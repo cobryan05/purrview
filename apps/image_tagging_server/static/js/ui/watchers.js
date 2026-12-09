@@ -3020,12 +3020,49 @@ export async function renderWatchProfileManager({ target }) {
         + 'saved beside the clip. Findings show on the event, and the frames can be sent to '
         + 'training.';
 
+      // Opt-in, because the tracker also follows furniture all day and recording those
+      // would cost disk for a map nobody asked for. Read by the running watcher every
+      // few minutes, so a change here needs no restart.
+      let heatmapLabels = [...(profile?.heatmapLabelUuidsJson || [])];
+      let heatmapDescendants = profile ? profile.heatmapIncludeDescendants !== false : true;
+      const heatmapHost = el('span', 'watch-heatmap-labels');
+      heatmapHost.dataset.testid = 'watch-heatmap-labels';
+      const heatmapHelp =
+        'Record where these subjects are seen on each camera, for heatmaps and paths in '
+        + 'Cameras › Activity. Costs roughly 100 KB a day for a few cats; nothing for labels not '
+        + 'picked. Picking a parent like “Cat” records each cat under its own name.';
+      const heatmapDropdown = createMultiSelectDropdown({
+        label: '',
+        items: labelItems,
+        defaultSelected: heatmapLabels,
+        showModeToggle: false,
+        allowExclude: false,
+        searchable: true,
+        emptySummary: 'Off',
+        emptyText: '(no labels defined)',
+        filterKey: 'watch-heatmap-labels',
+        hierarchyToggle: {
+          label: 'Include child labels',
+          default: heatmapDescendants,
+          onChange: (value) => {
+            heatmapDescendants = value;
+            onAnyChange();
+          },
+        },
+        onChange: (selected) => {
+          heatmapLabels = selected;
+          onAnyChange();
+        },
+      });
+      heatmapHost.appendChild(heatmapDropdown.element);
+
       const trackingHead = sectionHeader('Tracking', addLifetimeBtn, SECTION_HELP.tracking);
       trackingHead.insertBefore(wfield('Tracker', trackerSel, { help: trackerSel.title }), addLifetimeBtn);
       trackingHead.insertBefore(
         wfield('Find tracking mistakes', analyseBlips, { help: analyseBlips.title }),
         addLifetimeBtn,
       );
+      trackingHead.insertBefore(wfield('Location history', heatmapHost, { help: heatmapHelp }), addLifetimeBtn);
 
       const trackerParamsHost = el('div', 'watch-tracker-params-host');
       const tuning = document.createElement('details');
@@ -3352,6 +3389,8 @@ export async function renderWatchProfileManager({ target }) {
           trackerTypename: trackerSel.value,
           trackerParamsJson: trackerParams?.getParams() || {},
           blipAnalysisEnabled: analyseBlips.checked,
+          heatmapLabelUuidsJson: heatmapLabels,
+          heatmapIncludeDescendants: heatmapDescendants,
           // Blank means "the default", which the backend's own field default already is —
           // so send nothing rather than 0, which the watcher would clamp back up and the
           // field would then redisplay as a number the user never typed.

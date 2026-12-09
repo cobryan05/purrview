@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 from apps.db_server.manager import _THUMB_MEDIA_TYPE, Manager
+from apps.db_server.presence_routes import register_presence_routes
 from apps.helpers.consts import ApiTags, JsonKeys, JsonValues, TaskStatus
 from apps.helpers.datasetExport import EXPORT_FORMATS
 from apps.helpers.datasetImport import IMPORT_FORMATS
@@ -1827,6 +1828,7 @@ class WebApp:
         self._register_watch_profile_routes()
         self._register_recording_routes()
         self._register_model_group_routes()
+        register_presence_routes(self._app, self._manager)
         self._register_exception()
 
     @staticmethod

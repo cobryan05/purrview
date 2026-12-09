@@ -37,6 +37,7 @@ class ApiTags(str, Enum):
     SETTINGS = "settings"
     WATCH_PROFILES = "watch_profiles"
     RECORDINGS = "recordings"
+    PRESENCE = "presence"
 
 
 class TaskAccent(str, Enum):

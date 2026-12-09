@@ -311,6 +311,7 @@ SETTINGS_RAIL_SECTIONS = [
     "tab-settings-mqtt",
     "tab-settings-retention",
     "tab-settings-timelapse",
+    "tab-settings-presence",
     "tab-settings-models",
     "tab-settings-storage",
     "tab-settings-security",

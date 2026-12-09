@@ -72,6 +72,7 @@ function _settingsRailGroups() {
       items: [
         { tab: 'tab-settings-retention', label: 'Recording Retention', build: () => _buildRetentionSection() },
         { tab: 'tab-settings-timelapse', label: 'Timelapse Retention', build: () => _buildTimelapseRetentionSection() },
+        { tab: 'tab-settings-presence', label: 'Location History', build: () => _buildPresenceRetentionSection() },
         { tab: 'tab-settings-models', label: 'Model History', build: () => _buildModelHistorySection() },
         // Not awaited by its own tab either: the usage figures come from a directory
         // walk, and the pane renders its own placeholder and fills in when it lands.
@@ -671,6 +672,61 @@ async function _buildTimelapseRetentionSection() {
     + 'folder you also annotate in is safe. Deleting the action itself stops its old frames being '
     + 'managed, because nothing left names the folder — clear them out before removing it.';
   body.appendChild(caveat);
+
+  return section;
+}
+
+/**
+ * Location history bounds, mirroring `PRESENCE_*` in `apps/db_server/manager.py`.
+ *
+ * Heatmaps are never deleted by age, only coarsened: past the hourly window they are
+ * folded into one map per day, which is tiny. Paths are the only thing that expires.
+ */
+export const PRESENCE_HOURLY_DAYS_SETTING_KEY = 'presence_hourly_days';
+export const PRESENCE_PATH_DAYS_SETTING_KEY = 'presence_path_days';
+const PRESENCE_DEFAULT_HOURLY_DAYS = 30;
+const PRESENCE_DEFAULT_PATH_DAYS = 30;
+
+async function _buildPresenceRetentionSection() {
+  const { section, body } = _panel('Location History', { id: 'settings-section-presence-retention' });
+
+  const [hourlyDays, pathDays] = await Promise.all([
+    _numericSetting(PRESENCE_HOURLY_DAYS_SETTING_KEY, PRESENCE_DEFAULT_HOURLY_DAYS),
+    _numericSetting(PRESENCE_PATH_DAYS_SETTING_KEY, PRESENCE_DEFAULT_PATH_DAYS),
+  ]);
+
+  const note = document.createElement('p');
+  note.className = 'settings-dedup-warning';
+  note.textContent =
+    'Heatmaps and paths for the subjects a watcher records under "Location history", shown in '
+    + 'Cameras › Activity. A few cats on a handful of cameras cost roughly 100 KB a day. Heatmaps are '
+    + 'kept forever but coarsened to one map per day once they pass the first bound; paths are deleted '
+    + 'once they pass the second. The sweep runs about once an hour.';
+  body.appendChild(note);
+
+  body.appendChild(_boundRow({
+    label: 'Keep hour-by-hour heatmaps for',
+    description: 'Days. Older hours are merged into one map per day. Set to 0 to never merge.',
+    testid: 'settings-presence-hourly-days',
+    settingKey: PRESENCE_HOURLY_DAYS_SETTING_KEY,
+    value: hourlyDays,
+    unit: 'days',
+    describe: (n) => (n > 0
+      ? [`Merging hours older than ${n} day${n === 1 ? '' : 's'} into daily maps.`, 'info']
+      : ['Hourly maps are kept as they are, indefinitely.', 'muted']),
+  }));
+
+  body.appendChild(_boundRow({
+    label: 'Keep paths for',
+    description: 'Days. Set to 0 to keep every path.',
+    testid: 'settings-presence-path-days',
+    settingKey: PRESENCE_PATH_DAYS_SETTING_KEY,
+    value: pathDays,
+    unit: 'days',
+    describe: (n) => (n > 0
+      ? [`Deleting paths older than ${n} day${n === 1 ? '' : 's'}.`, 'info']
+      : ['Paths are kept indefinitely.', 'muted']),
+  }));
 
   return section;
 }

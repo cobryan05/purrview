@@ -213,6 +213,17 @@ def _make_event_blips_mock():
     return handle
 
 
+def _make_presence_mock():
+    """The Activity tab's reads. Unmocked, the proxy would reach a real db_server."""
+
+    async def handle(path: str, request):
+        return JSONResponse(
+            content={"status": "success", "segments": [], "paths": [], "poses": [], "rows": [], "pose": None}
+        )
+
+    return handle
+
+
 def _make_recordings_mock():
     async def handle(path: str, request):
         return JSONResponse(content={"status": "success", "recordings": [], "recording": None})
@@ -325,6 +336,7 @@ def live_server() -> Generator[str, None, None]:
         ("WATCH_PROFILES_PROXY", _make_watch_profiles_mock()),
         ("STORAGE_PROXY", _make_storage_mock()),
         ("CLIP_REPAIR_PROXY", _make_clip_repair_mock()),
+        ("PRESENCE_PROXY", _make_presence_mock()),
     ]
     originals = []
     for attr, mock_fn in proxies_and_mocks:

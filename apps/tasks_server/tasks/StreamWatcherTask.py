@@ -96,6 +96,7 @@ from apps.helpers.watch.rules import TRIGGER_ON_EXIT, RuleSpec, expand_descendan
 from apps.helpers.watch.scoping import FRAME_ANALYSED, action_applies, in_scope
 
 from ._filter_chain_runner import FilterChainRunner
+from ._presence_recorder import PresenceRecorder
 from ._watch_event_recorder import NullWatchEventRecorder, WatchEventRecorder
 from ._watch_pipeline import WatchPipeline, _format_duration, build_label_lifetimes, resolve_model_names
 from .ApplyFilterChainTask import _CLASSIFIER_KINDS, _HttpInferenceBackend, _read_model_kind
@@ -288,6 +289,7 @@ class StreamWatcherTask(Task):
         # needs the resolved profile uuid. `_open_event_uuids` used to live here as
         # unused scaffolding for exactly this job; the recorder owns that map now.
         self._recorder: WatchEventRecorder = _NULL_RECORDER
+        self._presence: Optional[PresenceRecorder] = None
         self._run_started_at: float = time.monotonic()
         self._label_ancestry: Dict[str, set] = {}
         # label_uuid → {"text": name, "color": color}. Inference returns a bare
@@ -1816,6 +1818,13 @@ class StreamWatcherTask(Task):
         self._status_msg = "Building pipelines"
         await self._build_pipelines(db_api_client)
 
+        self._presence = PresenceRecorder(
+            self._profile,
+            api_client_factory=self._manager.get_db_api_client,
+            ancestry=self._label_ancestry,
+            log=self.log,
+        )
+
         self._status_msg = "Loading actions"
         await self._build_actions(db_api_client)
 
@@ -1876,6 +1885,8 @@ class StreamWatcherTask(Task):
                 # for is a camera that has stopped producing frames, so the per-frame
                 # presence publish is precisely the thing that will not run.
                 self._expire_stale_presence(now)
+                # Starts background work only (flush, move checks, opt-in refresh).
+                self._presence.service(self._pipelines, now + self._wallclock_offset, self._is_watching)
                 # Fourth, and the same argument once more: a manual recording's cap is
                 # the user's only protection against recording until the disk fills, so
                 # a camera that fails mid-recording must still stop recording.
@@ -1944,6 +1955,10 @@ class StreamWatcherTask(Task):
             # Same reasoning, and same ordering: the closing edges above wrote their
             # sidecars out of these rings, so they are only dead weight afterwards.
             self._detection_tracks.clear()
+            try:
+                await self._presence.close()
+            except Exception:
+                logger.exception("Presence history: final flush failed")
 
         return {
             "eventsStarted": self._events_started,
@@ -2527,6 +2542,9 @@ class StreamWatcherTask(Task):
             # advance that state several times for one frame.
             present = pipeline.presence_labels(now)
             self._note_presence(pipeline, now, present)
+            presence = getattr(self, "_presence", None)
+            if presence is not None:
+                presence.note_frame(pipeline, now + self._wallclock_offset)
             self._publish_bridge_presence(pipeline, now, present)
             self._publish_bridge_telemetry(pipeline, now)
 
