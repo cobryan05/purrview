@@ -10236,6 +10236,11 @@ progress.progress-indeterminate:indeterminate {
   color: var(--text-muted);
 }
 
+.activity__capped {
+  color: var(--color-warning, #b26a00);
+  margin-top: 2px;
+}
+
 .activity__stage {
   position: relative;
   width: 100%;

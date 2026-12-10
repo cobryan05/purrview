@@ -22,7 +22,7 @@ import { flattenHierarchy } from '/app-static/js/ui/labelList.js';
 import { Logger, toast } from '/app-static/js/ui/utils/index.js';
 
 const PREF_KEY = 'nvr.activity';
-const PATH_LIMIT = 300;
+const PATH_LIMIT = 1000;
 const RANGES = [
   { key: '1d', text: 'Last 24 hours', days: 1 },
   { key: '7d', text: 'Last 7 days', days: 7 },
@@ -491,9 +491,15 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
       const bits = [`${labelName} on ${camName}: ${formatDuration(heat?.total || 0)} seen`];
       if (state.rangeKey !== 'custom') bits[0] += ` · ${rangeText}`;
       if (state.showPaths) {
-        bits.push(paths.length >= PATH_LIMIT ? `newest ${PATH_LIMIT} paths` : `${paths.length} path${paths.length === 1 ? '' : 's'}`);
+        bits.push(`${paths.length} path${paths.length === 1 ? '' : 's'}`);
       }
       summary.textContent = bits.join(' · ');
+      if (state.showPaths && (pathRes.paths || []).length >= PATH_LIMIT) {
+        const oldest = parseApiDate(pathRes.paths[pathRes.paths.length - 1].startedAt);
+        const note = el('div', 'activity__capped', `Showing only the newest ${PATH_LIMIT} paths, since ${_when(oldest)}. Narrow the range to see older ones.`);
+        note.dataset.testid = 'activity-paths-capped';
+        summary.appendChild(note);
+      }
     }
     renderLegend();
     draw();

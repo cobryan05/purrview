@@ -120,3 +120,28 @@ class TestCameraMoves:
         expect(warning).to_contain_text("saved clips")
         expect(warning.locator("[data-testid='activity-pose']")).to_have_count(2)
         expect(warning.locator("[data-testid='activity-pose-dismiss']")).to_have_count(0)
+
+
+def _path(started):
+    return {
+        "poseUuid": "p1",
+        "labelName": "Mina",
+        "startedAt": started,
+        "endedAt": started,
+        "eventUuid": None,
+        "points": [[0, 0.1, 0.5], [5, 0.2, 0.5]],
+    }
+
+
+class TestPathCap:
+    def test_a_capped_path_list_says_where_it_cuts_off(self, page: Page, base_url: str):
+        paths = [_path(f"2026-12-0{1 + i // 200}T10:00:00Z") for i in range(1000)][::-1]
+        _mock(page, [_pose("p1", "2026-11-01T00:00:00Z")], [_segment("p1", 600)], paths)
+        _open(page, base_url)
+        expect(page.locator("[data-testid='activity-paths-capped']")).to_contain_text("Dec 1")
+
+    def test_an_uncapped_path_list_has_no_cutoff_note(self, page: Page, base_url: str):
+        _mock(page, [_pose("p1", "2026-11-01T00:00:00Z")], [_segment("p1", 600)], [_path("2026-12-05T10:00:00Z")])
+        _open(page, base_url)
+        expect(page.locator("[data-testid='activity-summary']")).to_contain_text("1 path")
+        expect(page.locator("[data-testid='activity-paths-capped']")).to_have_count(0)
