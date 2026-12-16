@@ -10309,3 +10309,81 @@ progress.progress-indeterminate:indeterminate {
 .activity__legend-bar--paths {
   background: linear-gradient(to right, rgba(27, 100, 190, 0.5), rgb(204, 227, 253));
 }
+
+.activity__replay-btn {
+  width: auto;
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.activity__replay {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-width: 1280px;
+}
+
+.activity__replay[hidden] {
+  display: none;
+}
+
+.activity__replay-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.activity__replay-play {
+  width: 2.75rem;
+  margin: 0;
+  padding: var(--space-1) 0;
+}
+
+.activity__replay-clock {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.activity__replay-moving {
+  color: var(--text-muted);
+}
+
+.activity__replay-spacer {
+  flex: 1;
+}
+
+.activity__replay-speed {
+  width: auto;
+  margin: 0;
+  padding-top: var(--space-1);
+  padding-bottom: var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.activity__replay-track {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Inset by about a thumb radius so a tick sits under the thumb at the same moment. */
+.activity__replay-ticks {
+  width: calc(100% - 1.25rem);
+  height: 10px;
+  margin: 0 0.625rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+
+.activity__replay-scrub {
+  margin: 0;
+}
+
+.activity__legend-bar--replay {
+  width: 40px;
+  background: rgb(70, 225, 255);
+  box-shadow: 0 0 6px rgba(70, 225, 255, 0.8);
+}

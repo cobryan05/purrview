@@ -18,6 +18,14 @@ import {
   fetchPresenceSummary,
 } from '/app-static/js/shared/api/presence.js';
 import { parseApiDate } from '/app-static/js/shared/time.js';
+import {
+  FADE_REAL_S,
+  advance,
+  buildTimeline,
+  liveCount,
+  phaseAt,
+  pointsUntil,
+} from '/app-static/js/app/nvr/activity/replay.js';
 import { flattenHierarchy } from '/app-static/js/ui/labelList.js';
 import { Logger, toast } from '/app-static/js/ui/utils/index.js';
 
@@ -34,9 +42,15 @@ const RANGES = [
 const HEAT_RGB = [255, 140, 40];
 const PATH_OLD = [27, 100, 190];
 const PATH_NEW = [204, 227, 253];
+// Replay: moving paths in a bright cyan, everything else a quiet grey.
+const LIVE_RGB = [70, 225, 255];
+const QUIET_RGB = [170, 178, 190];
+const REPLAY_SPEEDS = [10, 60, 360, 1440, 3600];
 
 /** Released on re-render: the stage it watches is replaced each time the tab is opened. */
 let _resizeObserver = null;
+/** The replay's animation frame; cancelled on re-render so an old page stops ticking. */
+let _replayRaf = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -55,10 +69,16 @@ function _loadPrefs() {
 
 function _savePrefs(state) {
   try {
-    const { labelUuid, sourceUuid, rangeKey, customStart, customEnd, showHeat, showPaths, includeChildren } = state;
+    const {
+      labelUuid, sourceUuid, rangeKey, customStart, customEnd, showHeat, showPaths, includeChildren,
+      replaySpeed, replaySkipQuiet,
+    } = state;
     localStorage.setItem(
       PREF_KEY,
-      JSON.stringify({ labelUuid, sourceUuid, rangeKey, customStart, customEnd, showHeat, showPaths, includeChildren }),
+      JSON.stringify({
+        labelUuid, sourceUuid, rangeKey, customStart, customEnd, showHeat, showPaths, includeChildren,
+        replaySpeed, replaySkipQuiet,
+      }),
     );
   } catch {
     // Storage disabled; the view still works for this session.
@@ -96,6 +116,12 @@ export function formatDuration(seconds) {
 
 function _when(date) {
   return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function _clock(date) {
+  return date.toLocaleString(undefined, {
+    weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+  });
 }
 
 function _decodeGrid(b64) {
@@ -177,6 +203,8 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     showHeat: prefs.showHeat !== false,
     showPaths: prefs.showPaths !== false,
     includeChildren: prefs.includeChildren !== false,
+    replaySpeed: REPLAY_SPEEDS.includes(prefs.replaySpeed) ? prefs.replaySpeed : 60,
+    replaySkipQuiet: prefs.replaySkipQuiet !== false,
     poseUuid: null,
   };
 
@@ -218,6 +246,12 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
   const heatBox = toggle('Heatmap', state.showHeat, 'activity-show-heat');
   const pathsBox = toggle('Paths', state.showPaths, 'activity-show-paths');
   const childBox = toggle('Include child labels', state.includeChildren, 'activity-children');
+  const replayBtn = el('button', 'outline activity__replay-btn', '▶ Replay');
+  replayBtn.type = 'button';
+  replayBtn.dataset.testid = 'activity-replay';
+  replayBtn.title = 'Play this range’s paths back in time order';
+  replayBtn.setAttribute('aria-pressed', 'false');
+  toggles.appendChild(replayBtn);
   toolbar.appendChild(toggles);
 
   const notices = el('div', 'activity__notices');
@@ -238,6 +272,39 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
   stage.append(img, canvas, tooltip);
   page.appendChild(stage);
 
+  // ── replay bar ──
+  const replayBar = el('div', 'activity__replay');
+  replayBar.dataset.testid = 'activity-replay-bar';
+  replayBar.hidden = true;
+  const replayControls = el('div', 'activity__replay-controls');
+  const playBtn = el('button', 'activity__replay-play', '▶');
+  playBtn.type = 'button';
+  playBtn.dataset.testid = 'activity-replay-play';
+  playBtn.setAttribute('aria-label', 'Play');
+  const clockText = el('span', 'activity__replay-clock');
+  clockText.dataset.testid = 'activity-replay-clock';
+  const movingText = el('span', 'activity__replay-moving');
+  movingText.dataset.testid = 'activity-replay-moving';
+  const speedSel = el('select', 'activity__replay-speed');
+  speedSel.dataset.testid = 'activity-replay-speed';
+  speedSel.setAttribute('aria-label', 'Replay speed');
+  for (const s of REPLAY_SPEEDS) speedSel.appendChild(new Option(`${s}×`, String(s)));
+  speedSel.value = String(state.replaySpeed);
+  const skipBox = Object.assign(el('input'), { type: 'checkbox', checked: state.replaySkipQuiet });
+  skipBox.dataset.testid = 'activity-replay-skip';
+  const skipLabel = el('label', 'activity__toggle');
+  skipLabel.append(skipBox, document.createTextNode(' Skip quiet time'));
+  replayControls.append(playBtn, clockText, movingText, el('span', 'activity__replay-spacer'), speedSel, skipLabel);
+  const track = el('div', 'activity__replay-track');
+  const ticks = el('canvas', 'activity__replay-ticks');
+  const scrub = Object.assign(el('input'), { type: 'range', min: '0', max: '0', step: '1000', value: '0' });
+  scrub.className = 'activity__replay-scrub';
+  scrub.dataset.testid = 'activity-replay-scrub';
+  scrub.setAttribute('aria-label', 'Replay position');
+  track.append(ticks, scrub);
+  replayBar.append(replayControls, track);
+  page.appendChild(replayBar);
+
   const legend = el('div', 'activity__legend');
   page.appendChild(legend);
 
@@ -247,6 +314,12 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
   let paths = [];
   let hoverPath = null;
   let loadSeq = 0;
+  let heatLayer = null; // { canvas, w, h, heat } — the blurred heat drawn once per size
+  const replay = { open: false, playing: false, t: 0, last: null, timeline: buildTimeline([], () => 0) };
+  if (_replayRaf != null) cancelAnimationFrame(_replayRaf);
+  _replayRaf = null;
+
+  const holdMs = () => FADE_REAL_S * 1000 * state.replaySpeed;
 
   function recordedSet() {
     return _recordedLabels(profiles, labelsMap);
@@ -419,6 +492,7 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     if (!state.labelUuid || !state.sourceUuid) {
       summary.textContent = 'Choose a subject and a camera.';
       renderNotices([]);
+      resetTimeline();
       draw();
       return;
     }
@@ -436,7 +510,9 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     try {
       [heatRes, pathRes] = await Promise.all([
         fetchPresenceHeatmap(query),
-        state.showPaths ? fetchPresencePaths({ ...query, limit: PATH_LIMIT }) : { paths: [], poses: [] },
+        state.showPaths || replay.open
+          ? fetchPresencePaths({ ...query, limit: PATH_LIMIT })
+          : { paths: [], poses: [] },
       ]);
     } catch (err) {
       if (seq !== loadSeq) return;
@@ -467,6 +543,7 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
       heat = { grid, w: segment.gridW, h: segment.gridH, max, total: segment.totalS };
     }
     paths = (pathRes.paths || []).filter(p => (p.poseUuid || '') === (state.poseUuid ?? ''));
+    resetTimeline();
 
     const ref = pose?.refs?.find(r => r.regime === 'day') || pose?.refs?.[0] || null;
     if (pose && ref) {
@@ -487,11 +564,11 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     } else {
       const bits = [`${labelName} on ${camName}: ${formatDuration(heat?.total || 0)} seen`];
       if (state.rangeKey !== 'custom') bits[0] += ` · ${rangeText}`;
-      if (state.showPaths) {
+      if (state.showPaths || replay.open) {
         bits.push(`${paths.length} path${paths.length === 1 ? '' : 's'}`);
       }
       summary.textContent = bits.join(' · ');
-      if (state.showPaths && (pathRes.paths || []).length >= PATH_LIMIT) {
+      if ((state.showPaths || replay.open) && (pathRes.paths || []).length >= PATH_LIMIT) {
         const oldest = parseApiDate(pathRes.paths[pathRes.paths.length - 1].startedAt);
         const note = el('div', 'activity__capped', `Showing only the newest ${PATH_LIMIT} paths, since ${_when(oldest)}. Narrow the range to see older ones.`);
         note.dataset.testid = 'activity-paths-capped';
@@ -510,12 +587,111 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
       item.append(el('span', null, 'Less time'), bar, el('span', null, `More (${formatDuration(heat.max)}+ in one spot)`));
       legend.appendChild(item);
     }
-    if (state.showPaths && paths.length) {
+    if (replay.open && paths.length) {
+      const item = el('div', 'activity__legend-item');
+      const bar = el('span', 'activity__legend-bar activity__legend-bar--replay');
+      const rest = state.showPaths ? 'other paths faded' : 'turn on Paths to see the rest faded';
+      item.append(bar, el('span', null, `Moving now · ${rest} · click a moving path to open its clip`));
+      legend.appendChild(item);
+    } else if (state.showPaths && paths.length) {
       const item = el('div', 'activity__legend-item');
       const bar = el('span', 'activity__legend-bar activity__legend-bar--paths');
       item.append(el('span', null, 'Older path'), bar, el('span', null, 'Newer · click a path to open its clip'));
       legend.appendChild(item);
     }
+  }
+
+  // ── replay ──
+  function resetTimeline() {
+    replay.timeline = buildTimeline(paths, v => parseApiDate(v).getTime());
+    const { start, end } = replay.timeline;
+    if (replay.t < start || replay.t > end) replay.t = start;
+    scrub.max = String(Math.max(0, end - start));
+    renderTicks();
+    updateReplayUi();
+  }
+
+  function renderTicks() {
+    const rect = ticks.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    ticks.width = Math.max(1, Math.round(rect.width * dpr));
+    ticks.height = Math.max(1, Math.round(rect.height * dpr));
+    const ctx = ticks.getContext('2d');
+    ctx.clearRect(0, 0, ticks.width, ticks.height);
+    const { entries, start, end } = replay.timeline;
+    const span = end - start;
+    if (!entries.length || span <= 0) return;
+    ctx.fillStyle = `rgba(${PATH_OLD.join(',')},0.85)`;
+    for (const e of entries) {
+      const x0 = ((e.start - start) / span) * ticks.width;
+      const x1 = ((e.end - start) / span) * ticks.width;
+      ctx.fillRect(x0, 0, Math.max(dpr, x1 - x0), ticks.height);
+    }
+  }
+
+  function updateReplayUi() {
+    const { entries, start } = replay.timeline;
+    const has = entries.length > 0;
+    playBtn.disabled = scrub.disabled = !has;
+    playBtn.textContent = replay.playing ? '❚❚' : '▶';
+    playBtn.setAttribute('aria-label', replay.playing ? 'Pause' : 'Play');
+    scrub.value = String(Math.max(0, replay.t - start));
+    clockText.textContent = has ? _clock(new Date(replay.t)) : 'No paths to replay in this range';
+    const n = has ? liveCount(replay.timeline, replay.t) : 0;
+    movingText.textContent = has ? (n ? `${n} moving` : 'nothing moving') : '';
+  }
+
+  function stopPlaying() {
+    replay.playing = false;
+    replay.last = null;
+    if (_replayRaf != null) cancelAnimationFrame(_replayRaf);
+    _replayRaf = null;
+    updateReplayUi();
+  }
+
+  function tick(now) {
+    _replayRaf = null;
+    if (!replay.playing || !page.isConnected) {
+      replay.playing = false;
+      return;
+    }
+    // Capped so a backgrounded tab doesn't leap hours on return.
+    const dt = replay.last == null ? 0 : Math.min(100, now - replay.last);
+    replay.last = now;
+    const hold = holdMs();
+    replay.t = advance(replay.timeline, replay.t, dt * state.replaySpeed, {
+      skipQuiet: state.replaySkipQuiet,
+      holdMs: hold,
+    });
+    if (replay.t >= replay.timeline.end + hold) {
+      replay.t = replay.timeline.end;
+      stopPlaying();
+      draw();
+      return;
+    }
+    updateReplayUi();
+    draw();
+    _replayRaf = requestAnimationFrame(tick);
+  }
+
+  function play() {
+    const { entries, start, end } = replay.timeline;
+    if (!entries.length) return;
+    if (replay.t >= end) replay.t = start;
+    replay.playing = true;
+    replay.last = null;
+    updateReplayUi();
+    if (_replayRaf == null) _replayRaf = requestAnimationFrame(tick);
+  }
+
+  function setReplayOpen(open) {
+    replay.open = open;
+    replayBar.hidden = !open;
+    replayBtn.setAttribute('aria-pressed', String(open));
+    replayBtn.classList.toggle('is-active', open);
+    replayBtn.textContent = open ? '■ Stop replay' : '▶ Replay';
+    hoverPath = null;
+    if (!open) stopPlaying();
   }
 
   // ── drawing ──
@@ -531,32 +707,106 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     return { w, h, dpr };
   }
 
+  function heatCanvas(w, h) {
+    if (heatLayer && heatLayer.heat === heat && heatLayer.w === w && heatLayer.h === h) return heatLayer.canvas;
+    const layer = document.createElement('canvas');
+    layer.width = w;
+    layer.height = h;
+    const ctx = layer.getContext('2d');
+    const off = document.createElement('canvas');
+    off.width = heat.w;
+    off.height = heat.h;
+    const octx = off.getContext('2d');
+    const image = octx.createImageData(heat.w, heat.h);
+    for (let i = 0; i < heat.grid.length; i++) {
+      const v = Math.min(1, heat.grid[i] / heat.max);
+      if (v <= 0) continue;
+      // Square root: time-in-place is heavily skewed, and linear alpha hides all but the bed.
+      const a = Math.sqrt(v);
+      image.data[i * 4] = HEAT_RGB[0];
+      image.data[i * 4 + 1] = Math.round(HEAT_RGB[1] + (230 - HEAT_RGB[1]) * a * 0.6);
+      image.data[i * 4 + 2] = HEAT_RGB[2];
+      image.data[i * 4 + 3] = Math.round(40 + 200 * a);
+    }
+    octx.putImageData(image, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.filter = `blur(${Math.round((w / heat.w) * 0.7)}px)`;
+    ctx.drawImage(off, 0, 0, w, h);
+    ctx.restore();
+    heatLayer = { canvas: layer, w, h, heat };
+    return layer;
+  }
+
+  function strokePolyline(ctx, pts, rgba, width) {
+    ctx.strokeStyle = rgba;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    pts.forEach(([x, y], k) => (k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+    ctx.stroke();
+  }
+
+  /** Replay frame: moving paths drawn up to the playhead, finished ones fading out, the rest faint. */
+  function drawReplay(ctx, w, h, dpr) {
+    const t = replay.t;
+    const hold = holdMs();
+    const quiet = [];
+    const fading = [];
+    const live = [];
+    for (const e of replay.timeline.entries) {
+      const ph = phaseAt(e, t, hold);
+      if (ph.phase === 'live') live.push(e);
+      else if (ph.phase === 'fading') fading.push([e, ph.f]);
+      else if (state.showPaths) quiet.push([e, ph.phase === 'done' ? 0.3 : 0.14]);
+    }
+    const scaled = pts => pts.map(([x, y]) => [x * w, y * h]);
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (const [e, a] of quiet) {
+      strokePolyline(ctx, scaled(e.path.points.map(([, x, y]) => [x, y])), `rgba(${QUIET_RGB.join(',')},${a})`, 1.5 * dpr);
+    }
+    for (const [e, f] of fading) {
+      const [r, g, b] = _mix(LIVE_RGB, QUIET_RGB, f);
+      const a = 0.95 - (state.showPaths ? 0.65 : 0.95) * f;
+      const highlighted = hoverPath === e.path;
+      strokePolyline(
+        ctx,
+        scaled(e.path.points.map(([, x, y]) => [x, y])),
+        highlighted ? 'rgba(255,255,255,1)' : `rgba(${r},${g},${b},${a})`,
+        (highlighted ? 4 : 3 - f) * dpr,
+      );
+    }
+    for (const e of live) {
+      const pts = scaled(pointsUntil(e, t));
+      if (!pts.length) continue;
+      const highlighted = hoverPath === e.path;
+      ctx.shadowColor = `rgba(${LIVE_RGB.join(',')},0.8)`;
+      ctx.shadowBlur = 8 * dpr;
+      if (pts.length > 1) {
+        strokePolyline(ctx, pts, highlighted ? 'rgba(255,255,255,1)' : `rgba(${LIVE_RGB.join(',')},1)`, (highlighted ? 4 : 3) * dpr);
+      }
+      const [hx, hy] = pts[pts.length - 1];
+      ctx.beginPath();
+      ctx.arc(hx, hy, 6 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 2.5 * dpr;
+      ctx.strokeStyle = `rgba(${LIVE_RGB.join(',')},1)`;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   function draw() {
     const { w, h, dpr } = canvasGeometry();
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, w, h);
-    if (state.showHeat && heat && heat.max > 0) {
-      const off = document.createElement('canvas');
-      off.width = heat.w;
-      off.height = heat.h;
-      const octx = off.getContext('2d');
-      const image = octx.createImageData(heat.w, heat.h);
-      for (let i = 0; i < heat.grid.length; i++) {
-        const v = Math.min(1, heat.grid[i] / heat.max);
-        if (v <= 0) continue;
-        // Square root: time-in-place is heavily skewed, and linear alpha hides all but the bed.
-        const a = Math.sqrt(v);
-        image.data[i * 4] = HEAT_RGB[0];
-        image.data[i * 4 + 1] = Math.round(HEAT_RGB[1] + (230 - HEAT_RGB[1]) * a * 0.6);
-        image.data[i * 4 + 2] = HEAT_RGB[2];
-        image.data[i * 4 + 3] = Math.round(40 + 200 * a);
-      }
-      octx.putImageData(image, 0, 0);
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.filter = `blur(${Math.round((w / heat.w) * 0.7)}px)`;
-      ctx.drawImage(off, 0, 0, w, h);
-      ctx.restore();
+    if (state.showHeat && heat && heat.max > 0) ctx.drawImage(heatCanvas(w, h), 0, 0);
+    if (replay.open) {
+      drawReplay(ctx, w, h, dpr);
+      return;
     }
     if (state.showPaths && paths.length) {
       const n = paths.length;
@@ -590,10 +840,19 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     }
   }
 
+  /** Paths a click can reach: all of them, or during replay only the highlighted ones. */
+  function hittablePaths() {
+    if (!replay.open) return state.showPaths ? paths : [];
+    const hold = holdMs();
+    return replay.timeline.entries
+      .filter(e => ['live', 'fading'].includes(phaseAt(e, replay.t, hold).phase))
+      .map(e => e.path);
+  }
+
   function nearestPath(px, py, w, h, radius) {
     let best = null;
     let bestD = radius;
-    for (const p of paths) {
+    for (const p of hittablePaths()) {
       const pts = p.points.map(([, x, y]) => [x * w, y * h]);
       for (let k = 1; k < pts.length; k++) {
         const [ax, ay] = pts[k - 1];
@@ -617,7 +876,7 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     const { w, h, dpr } = canvasGeometry();
     const px = (e.clientX - rect.left) * dpr;
     const py = (e.clientY - rect.top) * dpr;
-    const found = state.showPaths ? nearestPath(px, py, w, h, 10 * dpr) : null;
+    const found = nearestPath(px, py, w, h, 10 * dpr);
     if (found !== hoverPath) {
       hoverPath = found;
       draw();
@@ -651,13 +910,18 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
   });
   canvas.addEventListener('click', async () => {
     if (!hoverPath?.eventUuid) return;
+    if (replay.playing) stopPlaying();
     const { openEventClipAt } = await import('/app-static/js/app/nvr/events/main.js');
     await openEventClipAt(hoverPath.eventUuid);
   });
 
   _resizeObserver?.disconnect();
-  _resizeObserver = new ResizeObserver(() => draw());
+  _resizeObserver = new ResizeObserver(() => {
+    renderTicks();
+    draw();
+  });
   _resizeObserver.observe(stage);
+  _resizeObserver.observe(track);
 
   // ── wiring ──
   subjectSel.addEventListener('change', () => {
@@ -692,7 +956,40 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
   });
   pathsBox.addEventListener('change', () => {
     state.showPaths = pathsBox.checked;
+    if (replay.open) {
+      _savePrefs(state);
+      renderLegend();
+      draw();
+      return;
+    }
     void load();
+  });
+  replayBtn.addEventListener('click', () => {
+    const opening = !replay.open;
+    setReplayOpen(opening);
+    if (opening && !paths.length && !state.showPaths) {
+      void load().then(() => renderTicks());
+    } else {
+      renderTicks();
+      updateReplayUi();
+      renderLegend();
+      draw();
+    }
+  });
+  playBtn.addEventListener('click', () => (replay.playing ? stopPlaying() : play()));
+  scrub.addEventListener('input', () => {
+    replay.t = replay.timeline.start + Number(scrub.value);
+    replay.last = null;
+    updateReplayUi();
+    draw();
+  });
+  speedSel.addEventListener('change', () => {
+    state.replaySpeed = Number(speedSel.value);
+    _savePrefs(state);
+  });
+  skipBox.addEventListener('change', () => {
+    state.replaySkipQuiet = skipBox.checked;
+    _savePrefs(state);
   });
   childBox.addEventListener('change', () => {
     state.includeChildren = childBox.checked;

@@ -149,3 +149,73 @@ class TestPathCap:
         _open(page, base_url)
         expect(page.locator("[data-testid='activity-summary']")).to_contain_text("1 path")
         expect(page.locator("[data-testid='activity-paths-capped']")).to_have_count(0)
+
+
+def _walk(start, end):
+    return {
+        "uuid": f"path-{start}",
+        "sourceUuid": "cam-1",
+        "labelUuid": "mina",
+        "labelName": "Mina",
+        "poseUuid": "p1",
+        "startedAt": start,
+        "endedAt": end,
+        "points": [[0, 0.1, 0.8], [60, 0.9, 0.7]],
+        "eventUuid": None,
+    }
+
+
+# Newest first, as the API returns them; four quiet hours between the two walks.
+WALKS = [_walk("2026-12-01T14:00:00Z", "2026-12-01T14:01:00Z"), _walk("2026-12-01T10:00:00Z", "2026-12-01T10:01:00Z")]
+
+
+def _seek(page: Page, offset_ms: int):
+    page.locator("[data-testid='activity-replay-scrub']").evaluate(
+        "(el, v) => { el.value = String(v); el.dispatchEvent(new Event('input')); }", offset_ms
+    )
+
+
+class TestReplay:
+    def _open_replay(self, page: Page, base_url: str):
+        _mock(page, [_pose("p1", "2026-11-01T00:00:00Z")], [_segment("p1", 120)], WALKS)
+        _open(page, base_url)
+        page.locator("[data-testid='activity-replay']").click()
+        expect(page.locator("[data-testid='activity-replay-bar']")).to_be_visible()
+        page.locator("[data-testid='activity-replay-speed']").select_option("10")
+
+    def test_scrubbing_shows_what_is_moving_at_that_moment(self, page: Page, base_url: str):
+        self._open_replay(page, base_url)
+        moving = page.locator("[data-testid='activity-replay-moving']")
+        _seek(page, 30_000)
+        expect(moving).to_have_text("1 moving")
+        _seek(page, 2 * 3600_000)
+        expect(moving).to_have_text("nothing moving")
+
+    def test_quiet_time_is_skipped_only_when_asked(self, page: Page, base_url: str):
+        self._open_replay(page, base_url)
+        moving = page.locator("[data-testid='activity-replay-moving']")
+        play = page.locator("[data-testid='activity-replay-play']")
+
+        page.locator("[data-testid='activity-replay-skip']").uncheck()
+        _seek(page, 90_000)
+        play.click()
+        # At 10×, the four-hour gap would take 24 minutes to play through.
+        page.wait_for_timeout(800)
+        expect(moving).to_have_text("nothing moving")
+        play.click()
+
+        page.locator("[data-testid='activity-replay-skip']").check()
+        play.click()
+        expect(moving).to_have_text("1 moving", timeout=3000)
+
+    def test_replay_loads_paths_even_with_the_paths_toggle_off(self, page: Page, base_url: str):
+        _mock(page, [_pose("p1", "2026-11-01T00:00:00Z")], [_segment("p1", 120)], WALKS)
+        _open(page, base_url)
+        page.locator("[data-testid='activity-show-paths']").uncheck()
+        summary = page.locator("[data-testid='activity-summary']")
+        expect(summary).not_to_contain_text("paths")
+
+        page.locator("[data-testid='activity-replay']").click()
+        expect(summary).to_contain_text("2 paths")
+        expect(page.locator("[data-testid='activity-replay-play']")).to_be_enabled()
+        expect(page.locator("[data-testid='activity-show-heat']")).to_be_visible()
