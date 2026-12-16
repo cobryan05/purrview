@@ -113,13 +113,17 @@ class TestCameraMoves:
         ).to_have_attribute("aria-pressed", "true")
         expect(page.locator("[data-testid='activity-summary']")).to_contain_text("2.0 h")
 
-    def test_backfilled_history_is_offered_apart_from_verified_positions(self, page: Page, base_url: str):
+    def test_backfilled_history_is_ignored_once_a_verified_position_has_data(self, page: Page, base_url: str):
         _mock(page, [_pose("p1", "2026-12-08T00:00:00Z")], [_segment("", 5400), _segment("p1", 600)])
         _open(page, base_url)
-        warning = page.locator("[data-testid='activity-moved-warning']")
-        expect(warning).to_contain_text("saved clips")
-        expect(warning.locator("[data-testid='activity-pose']")).to_have_count(2)
-        expect(warning.locator("[data-testid='activity-pose-dismiss']")).to_have_count(0)
+        expect(page.locator("[data-testid='activity-summary']")).to_contain_text("10 min")
+        expect(page.locator("[data-testid='activity-moved-warning']")).to_have_count(0)
+
+    def test_backfilled_history_is_shown_when_it_is_all_there_is(self, page: Page, base_url: str):
+        _mock(page, [_pose("p1", "2026-12-08T00:00:00Z")], [_segment("", 5400)])
+        _open(page, base_url)
+        expect(page.locator("[data-testid='activity-summary']")).to_contain_text("1.5 h")
+        expect(page.locator("[data-testid='activity-moved-warning']")).to_have_count(0)
 
 
 def _path(started):

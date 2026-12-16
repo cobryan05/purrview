@@ -317,14 +317,14 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
 
   /**
    * The positions a reader can pick between: every camera position overlapping the
-   * range, plus — first — history recorded with no position at all (backfilled from
-   * saved clips), which is shown on its own because nothing says which view it is.
+   * range. History with no position (backfilled from saved clips) is ignored once any
+   * real position has data, and offered only when it is all this camera has.
    */
   function positionsFor(poses, withData) {
-    const out = [];
-    if (withData.has('')) {
-      out.push({ key: '', pose: null, text: 'Earlier, from saved clips', unverified: true });
+    if (withData.has('') && !poses.some(p => withData.has(p.uuid))) {
+      return [{ key: '', pose: null, text: 'Earlier, from saved clips' }];
     }
+    const out = [];
     poses.forEach((p, i) => {
       const started = parseApiDate(p.startedAt);
       const ended = p.endedAt ? parseApiDate(p.endedAt) : null;
@@ -357,9 +357,6 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     const moves = positions.filter(p => p.dismissable).map(p => _when(parseApiDate(p.pose.startedAt)));
     const parts = [];
     if (moves.length) parts.push(`This camera moved during this range (${moves.join(', ')}).`);
-    if (positions.some(p => p.unverified)) {
-      parts.push('Some of this history was recovered from saved clips, from before move detection was running.');
-    }
     box.append(el('div', null, `⚠ ${parts.join(' ')} Positions don’t line up, so each is shown on its own — pick one:`));
     const chips = el('div', 'activity__poses');
     for (const position of positions) {
