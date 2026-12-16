@@ -157,8 +157,16 @@ class PresenceRecorder:
                 if not track.confirmed or not track.label_uuid:
                     continue
                 x, y = foot(track.bbox)
-                sightings.append(TrackSighting(track.track_id, track.label_uuid, x, y))
-            acc.observe_tracks(wall_at, min(gap, max(2.0 * interval, 2.0)), sightings, ended)
+                sightings.append(TrackSighting(track.track_id, track.label_uuid, x, y, track.matched_this_update))
+            tentative = []
+            all_tracks = getattr(pipeline.tracker, "all_tracks", None)
+            for track in all_tracks() if all_tracks else []:
+                label = track.label_uuid or track.observed_label_uuid
+                if track.confirmed or not label:
+                    continue
+                x, y = foot(track.bbox)
+                tentative.append(TrackSighting(track.track_id, label, x, y, track.matched_this_update))
+            acc.observe_tracks(wall_at, min(gap, max(2.0 * interval, 2.0)), sightings, ended, tentative)
             return
         acc.observe_tracks(wall_at, 0.0, [], ended)
         floor = getattr(pipeline.tracker, "track_thresh", None)
