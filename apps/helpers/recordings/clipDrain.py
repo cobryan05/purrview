@@ -26,12 +26,13 @@ Three properties are deliberate:
 
 import asyncio
 import logging
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, List, Optional, Protocol, Sequence
+from typing import Any, Awaitable, List, Optional, Protocol, Sequence, Tuple
 
 from apps.helpers.logUtils import TaskLogFn
 
@@ -61,6 +62,9 @@ _CLAMP_TOLERANCE_S = 0.5
 #: refused. Tight, because its purpose is placing boxes: a map that is a second out
 #: draws every box after the discrepancy a second late.
 _MAP_TOLERANCE_S = 0.75
+
+#: A part's hidden head shorter than this is timestamp rounding, not frames to re-time.
+_HEAD_TOLERANCE_S = 0.001
 
 
 class ExtractFn(Protocol):
@@ -306,12 +310,94 @@ def sweep_chunk_root(chunk_root: Path) -> int:
     return removed
 
 
-def concat_parts(parts: Sequence[Path], dest: Path, max_length_s: Optional[float] = None) -> int:
+def _packet_span(path: Path) -> Optional[Tuple[float, float]]:
+    """First video packet's PTS and the end of the last one, in the file's own timeline.
+
+    Edit lists applied, so a head hidden by one reads as negative.
+    """
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=pts_time,duration_time",
+        "-of",
+        "csv=p=0",
+        str(path),
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    first: Optional[float] = None
+    last_end: Optional[float] = None
+    for line in out.splitlines():
+        fields = line.split(",")
+        try:
+            pts = float(fields[0])
+        except ValueError:
+            continue
+        try:
+            duration = float(fields[1]) if len(fields) > 1 else 0.0
+        except ValueError:
+            duration = 0.0
+        first = pts if first is None else min(first, pts)
+        last_end = pts + duration if last_end is None else max(last_end, pts + duration)
+    if first is None or last_end is None:
+        return None
+    return first, last_end
+
+
+def _drop_edit_list(src: Path, dest: Path) -> bool:
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-ignore_editlist", "1", "-i", str(src)]
+    cmd += ["-c", "copy", "-f", "mp4", str(dest)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and dest.exists() and dest.stat().st_size > 0
+
+
+def _seamless_entries(parts: Sequence[Tuple[Path, bool]], staging: Path) -> List[Tuple[Path, Optional[float]]]:
+    """Concat-list entries `(file, outpoint)` for `(part, continues_previous)` pairs.
+
+    A continuing part with an edit-list head (negative first PTS) is replaced by a remux
+    of itself without the edit list, written into `staging`; its predecessor's outpoint
+    is set to the instant that head starts. Outpoint is seconds in the predecessor's own
+    timeline, or None for no cut.
+    """
+    entries: List[List[Any]] = []  # [file, outpoint, timeline end]
+    for path, continues in parts:
+        span = _packet_span(path)
+        fed = path
+        if continues and entries and span is not None and span[0] < -_HEAD_TOLERANCE_S:
+            previous = entries[-1]
+            cut = previous[2] - (-span[0]) if previous[2] is not None else None
+            raw = staging / f"{len(entries):03d}.mp4"
+            if cut is not None and cut > 0 and _drop_edit_list(path, raw):
+                previous[1] = cut
+                fed = raw
+                span = _packet_span(raw)
+        entries.append([fed, None, span[1] if span else None])
+    return [(entry[0], entry[1]) for entry in entries]
+
+
+def concat_parts(
+    parts: Sequence[Path],
+    dest: Path,
+    max_length_s: Optional[float] = None,
+    contiguous: Optional[Sequence[bool]] = None,
+) -> int:
     """Join `parts` into `dest` with the concat demuxer, returning the byte count.
 
     Stream copy, never a re-encode: every part came out of the same camera's recording
     through the same playback server, so the codec parameters are identical by
     construction and joining is a container-level operation.
+
+    `contiguous[i]` is True when part `i` begins exactly where part `i - 1` ends; only
+    those seams are re-timed (see `_seamless_entries`). Omitted or short: False.
 
     `-fflags +genpts` is not optional here. Each part carries its own timeline starting
     near zero, so concatenating them without regenerating timestamps produces
@@ -320,46 +406,59 @@ def concat_parts(parts: Sequence[Path], dest: Path, max_length_s: Optional[float
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_suffix(dest.suffix + ".part")
-    existing = [p for p in parts if p.exists() and p.stat().st_size > 0]
-    if not existing:
+    flags = list(contiguous) if contiguous is not None else []
+    flags += [False] * (len(parts) - len(flags))
+    kept: List[Tuple[Path, bool]] = []
+    follows = True
+    for path, continues in zip(parts, flags):
+        if not (path.exists() and path.stat().st_size > 0):
+            follows = False
+            continue
+        kept.append((path, bool(continues) and follows))
+        follows = True
+    if not kept:
         raise ValueError("No parts to concatenate")
 
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
-        for path in existing:
+    staging = Path(tempfile.mkdtemp(prefix=".concat-", dir=kept[0][0].parent))
+    list_path = staging / "list.txt"
+    try:
+        lines: List[str] = []
+        for path, outpoint in _seamless_entries(kept, staging):
             # The concat demuxer's own quoting rule: single quotes are escaped as '\''.
             escaped = str(path).replace("'", "'\\''")
-            handle.write(f"file '{escaped}'\n")
-        list_path = Path(handle.name)
+            lines.append(f"file '{escaped}'")
+            if outpoint is not None:
+                lines.append(f"outpoint {outpoint:.6f}")
+        list_path.write_text("\n".join(lines) + "\n")
 
-    cmd = [
-        "ffmpeg",
-        "-nostdin",
-        "-y",
-        "-fflags",
-        "+genpts",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        str(list_path),
-        "-c",
-        "copy",
-    ]
-    if max_length_s and max_length_s > 0:
-        # Trims the tail, keeping the head — the same end the single-cut path keeps, so
-        # a capped clip means the same thing however it was produced.
-        cmd += ["-t", f"{max_length_s:.3f}"]
-    # Named explicitly because the output goes to `<name>.mp4.part` — written under a
-    # temporary name so the orphan sweep and the file endpoint never see a half-written
-    # clip — and ffmpeg picks its muxer from the *extension*. `.part` matches none, so
-    # without this every assembled clip died with "Unable to find a suitable output
-    # format", surfacing as a bare `Invalid argument` on the output path that reads like
-    # a disk or permissions fault.
-    cmd += ["-f", "mp4"]
-    cmd.append(str(partial))
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-y",
+            "-fflags",
+            "+genpts",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_path),
+            "-c",
+            "copy",
+        ]
+        if max_length_s and max_length_s > 0:
+            # Trims the tail, keeping the head — the same end the single-cut path keeps, so
+            # a capped clip means the same thing however it was produced.
+            cmd += ["-t", f"{max_length_s:.3f}"]
+        # Named explicitly because the output goes to `<name>.mp4.part` — written under a
+        # temporary name so the orphan sweep and the file endpoint never see a half-written
+        # clip — and ffmpeg picks its muxer from the *extension*. `.part` matches none, so
+        # without this every assembled clip died with "Unable to find a suitable output
+        # format", surfacing as a bare `Invalid argument` on the output path that reads like
+        # a disk or permissions fault.
+        cmd += ["-f", "mp4"]
+        cmd.append(str(partial))
 
-    try:
         proc = subprocess.run(cmd, capture_output=True, timeout=300)
         if proc.returncode != 0 or not partial.exists():
             raise RuntimeError(f"ffmpeg concat failed: {proc.stderr[-300:].decode('utf-8', 'replace')}")
@@ -370,7 +469,7 @@ def concat_parts(parts: Sequence[Path], dest: Path, max_length_s: Optional[float
         partial.unlink(missing_ok=True)
         raise
     finally:
-        list_path.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 async def assemble(
@@ -391,14 +490,18 @@ async def assemble(
     """
     from .playbackClient import probe_duration_s
 
-    parts = [c.path for c in chunks] + ([tail] if tail is not None else [])
-    size = await asyncio.to_thread(concat_parts, parts, dest, max_length_s)
-    started_at = chunks[0].start if chunks else None
     # The seam between the last chunk and the tail, which `gap_before` cannot carry —
     # it lives on chunks, and the tail is not one.
     tail_gap = False
     if tail is not None and tail_start is not None and tail_actual_start is not None:
         tail_gap = (tail_actual_start - tail_start).total_seconds() > _CLAMP_TOLERANCE_S
+    parts = [c.path for c in chunks]
+    contiguous = [index > 0 and not c.gap_before for index, c in enumerate(chunks)]
+    if tail is not None:
+        parts.append(tail)
+        contiguous.append(bool(chunks) and not tail_gap)
+    size = await asyncio.to_thread(concat_parts, parts, dest, max_length_s, contiguous)
+    started_at = chunks[0].start if chunks else None
     measured = await probe_duration_s(dest)
     segments = segment_map(chunks, tail, tail_covered or (), measured)
     return {
