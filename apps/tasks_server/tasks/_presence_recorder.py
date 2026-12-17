@@ -37,6 +37,8 @@ CONFIG_REFRESH_S = 300.0
 SNAPSHOT_WEIGHT_CAP_S = 120.0
 #: Writes that failed are retried on the next flush, up to this many rows.
 MAX_UNSENT = 20000
+#: Seconds before a camera whose pose could not be loaded is tried again.
+LOAD_RETRY_S = 60.0
 REF_JPEG_QUALITY = 80
 
 
@@ -87,6 +89,8 @@ class PresenceRecorder:
         self._pose_versions: Dict[str, Tuple[Optional[str], Dict[str, str]]] = {}
         self._loaded: Set[str] = set()
         self._busy: Set[str] = set()
+        #: source -> wallclock before which a failed pose load is not retried.
+        self._load_retry_at: Dict[str, float] = {}
         self._tasks: Set[asyncio.Task] = set()
         self._io_lock = asyncio.Lock()
         self._unsent: Tuple[List[Any], List[Any]] = ([], [])
@@ -195,6 +199,8 @@ class PresenceRecorder:
                 if not source or source in self._busy or not watching(pipeline):
                     continue
                 if source not in self._loaded:
+                    if wall_now < self._load_retry_at.get(source, 0.0):
+                        continue
                     self._busy.add(source)
                     self._spawn(self._load_pose(source), source)
                     continue
@@ -307,6 +313,13 @@ class PresenceRecorder:
         return (pose.uuid, {r.regime: str(r.captured_at) for r in (pose.refs or [])})
 
     async def _load_pose(self, source: str) -> None:
+        try:
+            await self._load_pose_once(source)
+        except Exception:
+            self._load_retry_at[source] = time.time() + LOAD_RETRY_S
+            raise
+
+    async def _load_pose_once(self, source: str) -> None:
         api = PresenceApi(self._api_client_factory())
         resp = await asyncio.to_thread(api.get_current_camera_pose, source)
         if resp.status != JsonValues.SUCCESS:
@@ -324,11 +337,23 @@ class PresenceRecorder:
         monitor = self._monitors.setdefault(source, PoseMonitor())
         monitor.adopt_pose(pose.uuid if pose else None, refs)
         self._pose_versions[source] = self._version_of(pose)
-        if source in self._accumulators and pose is not None:
-            self._accumulators[source].set_pose(pose.uuid, time.time())
+        acc = self._accumulators.get(source)
+        if acc is not None and pose is not None:
+            # Anything held before the first load has no pose and belongs to this one.
+            acc.set_pose(pose.uuid, 0.0 if not acc.pose_uuid else time.time())
+        self._load_retry_at.pop(source, None)
         self._loaded.add(source)
 
     async def _check_pose(self, source: str, frame: np.ndarray, wall_now: float) -> None:
+        try:
+            await self._check_pose_once(source, frame, wall_now)
+        except Exception:
+            # The monitor adopted this frame as a reference before the write; reload what
+            # the DB actually holds so a failed move or ref write is re-decided.
+            self._loaded.discard(source)
+            raise
+
+    async def _check_pose_once(self, source: str, frame: np.ndarray, wall_now: float) -> None:
         monitor = self._monitors[source]
         decision: Optional[PoseDecision] = await asyncio.to_thread(monitor.evaluate, wall_now, frame)
         if decision is None:
@@ -352,8 +377,10 @@ class PresenceRecorder:
                 detection.update(decision.comparison.as_detection())
             async with self._io_lock:
                 # Everything held for the old position is written first, so the server's
-                # re-tagging of data since the move covers it.
-                await self._flush_locked()
+                # re-tagging of data since the move covers it. An initial pose has no old
+                # position: what is held is re-tagged locally instead.
+                if decision.kind == "moved":
+                    await self._flush_locked()
                 resp = await asyncio.to_thread(
                     api.open_camera_pose,
                     m["open"](source_uuid=source, started_at=_utc(decision.started_at), detection=detection, ref=ref),
@@ -364,7 +391,7 @@ class PresenceRecorder:
                 self._pose_versions[source] = self._version_of(resp.pose)
                 acc = self._accumulators.get(source)
                 if acc is not None:
-                    acc.set_pose(resp.pose.uuid, decision.started_at)
+                    acc.set_pose(resp.pose.uuid, decision.started_at if decision.kind == "moved" else 0.0)
             if decision.kind == "moved":
                 self.moves_detected += 1
                 self._log(f"Camera {source} appears to have moved; heatmaps start a new position from here")

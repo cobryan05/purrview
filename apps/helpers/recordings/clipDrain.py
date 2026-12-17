@@ -307,6 +307,9 @@ def sweep_chunk_root(chunk_root: Path) -> int:
             removed += 1
         except OSError:
             logger.debug("Could not sweep drained chunk %s", path, exc_info=True)
+    for staging in list(root.rglob(".concat-*")):
+        if staging.is_dir():
+            shutil.rmtree(staging, ignore_errors=True)
     return removed
 
 

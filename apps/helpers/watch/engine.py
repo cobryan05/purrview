@@ -70,11 +70,16 @@ def _slot_refs(kind: str, refs: Sequence[str]) -> List[Optional[str]]:
 
 
 def _subject_test(spec: RuleSpec):
-    """Which tracks fill a rule's subject slot, for its stationary filter."""
+    """Which tracks fill a rule's subject slot, for its stationary filter.
+
+    Labels that also fill the target slot are excluded: the filter hides tracks from the
+    whole predicate, and a target is expected to stay put.
+    """
+    targets = frozenset(spec.subject_b_refs) if spec.subject_b_kind == "label" else frozenset()
     if spec.subject_a_kind == "any":
-        return lambda track: True
+        return lambda track: track.label_uuid not in targets
     if spec.subject_a_kind == "label":
-        refs = frozenset(spec.subject_a_refs)
+        refs = frozenset(spec.subject_a_refs) - targets
         return lambda track: track.label_uuid in refs
     return lambda track: False
 

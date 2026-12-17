@@ -517,6 +517,9 @@ export async function renderActivity({ target = 'nvr-activity-box' } = {}) {
     } catch (err) {
       if (seq !== loadSeq) return;
       summary.textContent = `Could not load activity: ${err.message}`;
+      resetTimeline();
+      renderLegend();
+      draw();
       return;
     }
     if (seq !== loadSeq) return;

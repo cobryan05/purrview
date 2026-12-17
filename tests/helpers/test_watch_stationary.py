@@ -110,3 +110,32 @@ class TestOnlyTheStationarySpotIsIgnored:
         signals = [s for dt in range(5) for s in engine.step([_person(1, COAT_RACK)], HOUR + 100 + dt)]
 
         assert [s for s in signals if s.phase is EventPhase.START]
+
+
+class TestATargetIsNeverHidden:
+    def test_anything_near_a_parked_car_still_fires_once_the_car_has_sat_for_hours(self):
+        car_label, car = "label-car", (300.0, 300.0, 600.0, 500.0)
+        rule = RuleSpec(
+            uuid="rule-near-car",
+            name="anything at the car",
+            subject_a_kind="any",
+            subject_a_refs=[],
+            relation="overlaps",
+            subject_b_kind="label",
+            subject_b_refs=[car_label],
+            threshold=0.01,
+            min_duration_s=1.0,
+            rearm_delay_s=10.0,
+            max_duration_s=300.0,
+            stationary_ignore_after_s=60.0,
+        )
+        engine = _engine(rule)
+        for t in range(0, 600, 5):
+            engine.step([_person(1, car, label=car_label)], float(t))
+
+        signals = []
+        for dt in range(5):
+            walker = _person(2, (280.0 + 10 * dt, 350.0, 340.0 + 10 * dt, 520.0))
+            signals += engine.step([_person(1, car, label=car_label), walker], 600.0 + dt)
+
+        assert [s for s in signals if s.phase is EventPhase.START]
