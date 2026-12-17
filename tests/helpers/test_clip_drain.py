@@ -412,6 +412,119 @@ class TestConcatParts:
             concat_parts([tmp_path / "missing.mp4"], tmp_path / "out.mp4")
         assert not (tmp_path / "out.mp4").exists()
 
+    @staticmethod
+    def _frames(path: Path) -> list:
+        """`(pts, md5)` of every decoded frame, as a player would present them."""
+        out = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-vsync", "passthrough", "-f", "framemd5", "-"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout
+        rows = [line.split(",") for line in out.splitlines() if line and not line.startswith("#")]
+        return [(int(row[2]), row[5].strip()) for row in rows]
+
+    @staticmethod
+    def _first_packet_pts(path: Path) -> float:
+        out = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return float(out.split()[0])
+
+    def test_contiguous_mid_gop_parts_join_without_repeating_frames(self, tmp_path):
+        """MediaMTX cuts a window that opens mid-GOP from the keyframe before it and hides
+        the extra head behind an edit list. Each drained chunk after the first carries that
+        head, which duplicates the end of the chunk before it; joined naively, the head is
+        crushed into a single instant and the clip visibly jumps at every chunk seam."""
+        src = tmp_path / "src.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10:duration=4.5",
+                "-c:v",
+                "libx264",
+                "-g",
+                "10",
+                "-keyint_min",
+                "10",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                str(src),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        # Stream-copy seeking reproduces MediaMTX's shape: starts at the prior keyframe,
+        # negative-PTS head, edit list trimming it.
+        parts = []
+        for index, (start, span) in enumerate([(0.0, 1.5), (1.5, 1.7), (3.2, 1.3)]):
+            part = tmp_path / f"p{index}.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-y",
+                    "-ss",
+                    str(start),
+                    "-i",
+                    str(src),
+                    "-t",
+                    str(span),
+                    "-c",
+                    "copy",
+                    str(part),
+                ],
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+            parts.append(part)
+        assert self._first_packet_pts(parts[1]) < 0, "fixture no longer produces a mid-GOP head"
+
+        dest = tmp_path / "joined.mp4"
+        concat_parts(parts, dest, contiguous=[False, True, True])
+
+        joined = self._frames(dest)
+        assert [h for _, h in joined] == [h for _, h in self._frames(src)]
+        steps = {b - a for (a, _), (b, _) in zip(joined, joined[1:])}
+        assert len(steps) == 1, f"frames are not evenly spaced across the seams: {sorted(steps)}"
+
+    def test_a_gap_between_parts_keeps_the_earlier_part_whole(self, tmp_path):
+        """A part that does not continue its predecessor duplicates nothing, so nothing of
+        the earlier part may be trimmed to make room for its head."""
+        a = self._part(tmp_path / "a.mp4", seconds=2)
+        b = self._part(tmp_path / "b.mp4", seconds=2)
+        dest = tmp_path / "joined.mp4"
+
+        concat_parts([a, b], dest, contiguous=[False, False])
+
+        assert len(self._frames(dest)) == len(self._frames(a)) + len(self._frames(b))
+
     def test_a_length_cap_trims_the_tail(self, tmp_path):
         """`max_length_s` keeps the head, the same end the single-cut path keeps."""
         parts = [self._part(tmp_path / "a.mp4", seconds=2), self._part(tmp_path / "b.mp4", seconds=2)]
