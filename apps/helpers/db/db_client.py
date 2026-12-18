@@ -18,6 +18,7 @@ from alembic.config import Config as AlembicConfig
 ALEMBIC_INI_PATH = Path(__file__).parent / "alembic.ini"
 
 import jstyleson
+import numpy as np
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util.exc import CommandError as AlembicCommandError
@@ -36,8 +37,10 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from apps import FILES_ROOT
 from apps.helpers.consts import JsonValues, TaskStatus
 from apps.helpers.logUtils import LOG_LEVEL
+from apps.helpers.presence import codec as presence_codec
 from apps.helpers.recordings.blips import KIND_IDENTITY_SWITCH
 from apps.helpers.suppressionGroups import suppression_group_for
+from apps.helpers.timeUtils import ensure_utc
 from apps.helpers.watch.events import EventCloseReason
 
 from .types import (
@@ -60,6 +63,10 @@ from .types import (
     BBoxTagTerm,
     BBoxVerificationTerm,
     BlipState,
+    CameraPose,
+    CameraPoseRead,
+    CameraPoseRef,
+    CameraPoseRefRead,
     Dataset,
     DatasetCreate,
     DatasetFilterCriteria,
@@ -77,6 +84,8 @@ from .types import (
     FilterChainStep,
     FilterChainUpdate,
     FilterTerm,
+    HeatmapBucketWrite,
+    HeatmapSegmentRead,
     ImageItemStatus,
     ImageLabel,
     ImageLabelState,
@@ -109,6 +118,11 @@ from .types import (
     ModelGroupRead,
     ModelGroupUpdate,
     ObjectLabelTerm,
+    PresenceHeatmap,
+    PresencePath,
+    PresencePathRead,
+    PresencePathWrite,
+    PresenceSummaryRow,
     PresentLabelRead,
     PreviewCandidate,
     PreviewCandidateCreate,
@@ -7676,6 +7690,28 @@ class DbClient:
             selectinload(WatchProfile.label_lifetimes),
         )
 
+    async def _with_stored_lists(self, uuid: str, data: WatchProfileUpdate) -> WatchProfileUpdate:
+        """`data` with each child list it omits filled from the stored profile.
+
+        An omitted list is left unchanged by the update, so the lists that were sent must
+        be checked against it: a rule's zones against the stored sources, an action's
+        rules against the stored rules. Returned unchanged when no list was sent, or the
+        profile does not exist.
+        """
+        lists = ("sources", "rules", "actions")
+        if all(getattr(data, name) is None for name in lists):
+            return data
+        stored = await self.get_watch_profile(uuid)
+        if stored is None:
+            return data
+        models = {"sources": WatchProfileSourceWrite, "rules": InteractionRuleWrite, "actions": WatchActionWrite}
+        fill = {
+            name: [models[name].model_validate(row.model_dump()) for row in getattr(stored, name)]
+            for name in lists
+            if getattr(data, name) is None
+        }
+        return data.model_copy(update=fill)
+
     async def _validate_watch_profile(self, data) -> None:
         """Cross-entity checks the per-model validators cannot see.
 
@@ -7844,6 +7880,7 @@ class DbClient:
                     threshold=rule.threshold,
                     margin=rule.margin,
                     motion_sensitivity=rule.motion_sensitivity,
+                    stationary_ignore_after_s=rule.stationary_ignore_after_s,
                     trigger=rule.trigger.value,
                     min_duration_s=rule.min_duration_s,
                     rearm_delay_s=rule.rearm_delay_s,
@@ -7907,6 +7944,8 @@ class DbClient:
                 default_analysis_fps=data.default_analysis_fps,
                 default_analysis_width=data.default_analysis_width,
                 default_manual_recording_s=data.default_manual_recording_s,
+                heatmap_label_uuids_json=list(data.heatmap_label_uuids_json),
+                heatmap_include_descendants=data.heatmap_include_descendants,
             )
             session.add(profile)
             await session.flush()
@@ -7920,7 +7959,7 @@ class DbClient:
             return self._wp_to_read(result.one())
 
     async def update_watch_profile(self, uuid: str, data: WatchProfileUpdate) -> Optional[WatchProfileRead]:
-        await self._validate_watch_profile(data)
+        await self._validate_watch_profile(await self._with_stored_lists(uuid, data))
         async with self._async_session_maker() as session:
             result = await session.exec(select(WatchProfile).where(WatchProfile.uuid == uuid))
             profile = result.one_or_none()
@@ -9824,3 +9863,546 @@ class DbClient:
                 select(ImageRecord.uuid, ImageRecord.filename).where(ImageRecord.uuid.in_(list(image_uuids)))
             )
             return {uuid: filename for uuid, filename in result.all()}
+
+    # ─── presence history: heatmaps, paths, camera poses ────────────────────
+
+    async def expand_label_descendants(self, label_uuids: Sequence[str]) -> Set[str]:
+        """`label_uuids` plus every label beneath them in the hierarchy."""
+        wanted = {u for u in label_uuids if u}
+        if not wanted:
+            return set()
+        async with self._async_session_maker() as session:
+            rows = (await session.exec(select(Label.uuid, Label.parent_uuid))).all()
+        children: Dict[Optional[str], List[str]] = defaultdict(list)
+        for uuid, parent in rows:
+            children[parent].append(uuid)
+        result = set(wanted)
+        stack = list(wanted)
+        while stack:
+            for child in children.get(stack.pop(), []):
+                if child not in result:
+                    result.add(child)
+                    stack.append(child)
+        return result
+
+    @staticmethod
+    async def _pose_aliases(session: Any, pose_uuids: Set[str]) -> Dict[str, str]:
+        """Map each pose uuid to the live pose it was merged into (itself if live).
+
+        Follows `merged_into` chains; `""` and unknown uuids map to themselves.
+        """
+        resolved: Dict[str, str] = {}
+        if not any(pose_uuids):
+            return {u: u for u in pose_uuids}
+        rows = (await session.exec(select(CameraPose.uuid, CameraPose.merged_into))).all()
+        merged = {uuid: target for uuid, target in rows if target}
+        for uuid in pose_uuids:
+            seen = set()
+            current = uuid
+            while current in merged and current not in seen:
+                seen.add(current)
+                current = merged[current]
+            resolved[uuid] = current
+        return resolved
+
+    @staticmethod
+    async def _add_heatmap(
+        session: Any,
+        source_uuid: str,
+        label_uuid: str,
+        pose_uuid: str,
+        bucket_start: datetime,
+        bucket_s: int,
+        grid: "np.ndarray",
+        total_s: float,
+    ) -> None:
+        bucket_start = ensure_utc(bucket_start)
+        row = await session.get(PresenceHeatmap, (source_uuid, label_uuid, pose_uuid, bucket_start, bucket_s))
+        if row is None:
+            session.add(
+                PresenceHeatmap(
+                    source_uuid=source_uuid,
+                    label_uuid=label_uuid,
+                    pose_uuid=pose_uuid,
+                    bucket_start=bucket_start,
+                    bucket_s=bucket_s,
+                    total_s=float(total_s),
+                    grid=presence_codec.encode_grid(grid),
+                )
+            )
+            return
+        row.grid = presence_codec.encode_grid(presence_codec.decode_grid(row.grid) + grid)
+        row.total_s = float(row.total_s or 0.0) + float(total_s)
+        session.add(row)
+
+    async def record_presence(
+        self, buckets: Sequence[HeatmapBucketWrite], paths: Sequence[PresencePathWrite]
+    ) -> Tuple[int, int]:
+        """Add heatmap buckets (summed into any existing row) and insert paths.
+
+        Rows for a source that no longer exists are dropped rather than failing the
+        batch: the watcher flushes after the fact, and a deleted camera must not cost
+        the other cameras' data.
+        """
+        if not buckets and not paths:
+            return 0, 0
+        async with self._async_session_maker() as session:
+            sources = {b.source_uuid for b in buckets} | {p.source_uuid for p in paths}
+            live = set((await session.exec(select(Source.uuid).where(Source.uuid.in_(list(sources))))).all())
+            aliases = await self._pose_aliases(session, {b.pose_uuid for b in buckets} | {p.pose_uuid for p in paths})
+            written_b = 0
+            for b in buckets:
+                if b.source_uuid not in live or not b.label_uuid:
+                    continue
+                grid = presence_codec.decode_grid(presence_codec.unb64(b.grid_b64))
+                await self._add_heatmap(
+                    session,
+                    b.source_uuid,
+                    b.label_uuid,
+                    aliases.get(b.pose_uuid, b.pose_uuid),
+                    b.bucket_start,
+                    b.bucket_s,
+                    grid,
+                    b.total_s,
+                )
+                written_b += 1
+            written_p = 0
+            for p in paths:
+                if p.source_uuid not in live or not p.label_uuid:
+                    continue
+                blob = presence_codec.unb64(p.points_b64)
+                session.add(
+                    PresencePath(
+                        source_uuid=p.source_uuid,
+                        label_uuid=p.label_uuid,
+                        pose_uuid=aliases.get(p.pose_uuid, p.pose_uuid),
+                        started_at=p.started_at,
+                        ended_at=p.ended_at,
+                        point_count=len(blob) // 8,
+                        points=blob,
+                    )
+                )
+                written_p += 1
+            await session.commit()
+            return written_b, written_p
+
+    @staticmethod
+    def _overlaps_range(bucket_start: datetime, bucket_s: int, start: datetime, end: datetime) -> bool:
+        bucket_start = ensure_utc(bucket_start)
+        return bucket_start < end and bucket_start + timedelta(seconds=bucket_s) > start
+
+    async def presence_heatmap(
+        self, source_uuid: str, label_uuids: Sequence[str], start: datetime, end: datetime
+    ) -> List[HeatmapSegmentRead]:
+        """Summed heatmap for these labels on one camera, one segment per camera pose.
+
+        A daily bucket that only partly overlaps the range is counted whole — dailies
+        exist only past the hourly retention, where day resolution is what is kept.
+        """
+        start, end = ensure_utc(start), ensure_utc(end)
+        if not label_uuids or end <= start:
+            return []
+        async with self._async_session_maker() as session:
+            rows = (
+                await session.exec(
+                    select(PresenceHeatmap).where(
+                        PresenceHeatmap.source_uuid == source_uuid,
+                        PresenceHeatmap.label_uuid.in_(list(label_uuids)),
+                        PresenceHeatmap.bucket_start < end,
+                        PresenceHeatmap.bucket_start >= start - timedelta(seconds=presence_codec.DAILY_BUCKET_S),
+                    )
+                )
+            ).all()
+            rows = [r for r in rows if self._overlaps_range(r.bucket_start, r.bucket_s, start, end)]
+            aliases = await self._pose_aliases(session, {r.pose_uuid for r in rows})
+            by_pose: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                pose = aliases.get(r.pose_uuid, r.pose_uuid)
+                acc = by_pose.setdefault(pose, {"grid": presence_codec.empty_grid(), "total": 0.0, "times": []})
+                acc["grid"] += presence_codec.decode_grid(r.grid)
+                acc["total"] += float(r.total_s or 0.0)
+                acc["times"].append(ensure_utc(r.bucket_start))
+            poses = await self._camera_pose_reads(session, [p for p in by_pose if p])
+        segments = []
+        for pose_uuid, acc in by_pose.items():
+            segments.append(
+                HeatmapSegmentRead(
+                    pose_uuid=pose_uuid,
+                    pose=poses.get(pose_uuid),
+                    grid_w=presence_codec.GRID_W,
+                    grid_h=presence_codec.GRID_H,
+                    grid_b64=presence_codec.b64(np.ascontiguousarray(acc["grid"], dtype="<f4").tobytes()),
+                    total_s=round(acc["total"], 1),
+                    first_bucket=min(acc["times"]),
+                    last_bucket=max(acc["times"]),
+                )
+            )
+        segments.sort(key=lambda s: s.first_bucket or datetime.min.replace(tzinfo=timezone.utc))
+        return segments
+
+    async def presence_paths(
+        self,
+        source_uuid: str,
+        label_uuids: Sequence[str],
+        start: datetime,
+        end: datetime,
+        limit: int = 500,
+    ) -> List[PresencePathRead]:
+        """Paths overlapping the range, newest first, each linked to an overlapping clip if one exists."""
+        start, end = ensure_utc(start), ensure_utc(end)
+        if not label_uuids or end <= start:
+            return []
+        async with self._async_session_maker() as session:
+            rows = (
+                await session.exec(
+                    select(PresencePath)
+                    .where(
+                        PresencePath.source_uuid == source_uuid,
+                        PresencePath.label_uuid.in_(list(label_uuids)),
+                        PresencePath.started_at < end,
+                        PresencePath.ended_at > start,
+                    )
+                    .order_by(PresencePath.started_at.desc())
+                    .limit(max(1, min(int(limit), 5000)))
+                )
+            ).all()
+            if not rows:
+                return []
+            aliases = await self._pose_aliases(session, {r.pose_uuid for r in rows})
+            names = dict(
+                (await session.exec(select(Label.uuid, Label.name).where(Label.uuid.in_(list(set(label_uuids)))))).all()
+            )
+            lo = min(ensure_utc(r.started_at) for r in rows)
+            hi = max(ensure_utc(r.ended_at) for r in rows)
+            clips = (
+                await session.exec(
+                    select(Recording.event_uuid, Recording.started_at, Recording.ended_at).where(
+                        Recording.source_uuid == source_uuid,
+                        Recording.event_uuid.is_not(None),
+                        Recording.started_at < hi,
+                        Recording.ended_at > lo,
+                    )
+                )
+            ).all()
+        clips = [(e, ensure_utc(s), ensure_utc(t)) for e, s, t in clips if s and t]
+        result = []
+        for r in rows:
+            started, ended = ensure_utc(r.started_at), ensure_utc(r.ended_at)
+            best, best_overlap = None, 0.0
+            for event_uuid, c_start, c_end in clips:
+                overlap = (min(ended, c_end) - max(started, c_start)).total_seconds()
+                if overlap > best_overlap:
+                    best, best_overlap = event_uuid, overlap
+            result.append(
+                PresencePathRead(
+                    uuid=r.uuid,
+                    source_uuid=r.source_uuid,
+                    label_uuid=r.label_uuid,
+                    label_name=names.get(r.label_uuid),
+                    pose_uuid=aliases.get(r.pose_uuid, r.pose_uuid),
+                    started_at=started,
+                    ended_at=ended,
+                    points=presence_codec.decode_points(r.points),
+                    event_uuid=best,
+                )
+            )
+        return result
+
+    async def presence_summary(self, start: datetime, end: datetime) -> List[PresenceSummaryRow]:
+        """Seconds recorded per (camera, label) in the range — what the Activity pickers offer."""
+        start, end = ensure_utc(start), ensure_utc(end)
+        async with self._async_session_maker() as session:
+            rows = (
+                await session.exec(
+                    select(
+                        PresenceHeatmap.source_uuid,
+                        PresenceHeatmap.label_uuid,
+                        PresenceHeatmap.bucket_start,
+                        PresenceHeatmap.bucket_s,
+                        PresenceHeatmap.total_s,
+                    ).where(
+                        PresenceHeatmap.bucket_start < end,
+                        PresenceHeatmap.bucket_start >= start - timedelta(seconds=presence_codec.DAILY_BUCKET_S),
+                    )
+                )
+            ).all()
+            totals: Dict[Tuple[str, str], float] = defaultdict(float)
+            for source_uuid, label_uuid, bucket_start, bucket_s, total_s in rows:
+                if self._overlaps_range(bucket_start, bucket_s, start, end):
+                    totals[(source_uuid, label_uuid)] += float(total_s or 0.0)
+            names = dict(
+                (
+                    await session.exec(
+                        select(Label.uuid, Label.name).where(Label.uuid.in_(list({k[1] for k in totals})))
+                    )
+                ).all()
+            )
+        return [
+            PresenceSummaryRow(source_uuid=s, label_uuid=l, label_name=names.get(l), total_s=round(t, 1))
+            for (s, l), t in sorted(totals.items(), key=lambda kv: -kv[1])
+        ]
+
+    # camera poses
+
+    @staticmethod
+    async def _camera_pose_reads(session: Any, pose_uuids: Sequence[str]) -> Dict[str, CameraPoseRead]:
+        if not pose_uuids:
+            return {}
+        poses = (await session.exec(select(CameraPose).where(CameraPose.uuid.in_(list(pose_uuids))))).all()
+        refs = (
+            await session.exec(
+                select(
+                    CameraPoseRef.pose_uuid,
+                    CameraPoseRef.regime,
+                    CameraPoseRef.captured_at,
+                    CameraPoseRef.width,
+                    CameraPoseRef.height,
+                ).where(CameraPoseRef.pose_uuid.in_(list(pose_uuids)))
+            )
+        ).all()
+        by_pose: Dict[str, List[CameraPoseRefRead]] = defaultdict(list)
+        for pose_uuid, regime, captured_at, width, height in refs:
+            by_pose[pose_uuid].append(
+                CameraPoseRefRead(regime=regime, captured_at=captured_at, width=width or 0, height=height or 0)
+            )
+        result = {}
+        for pose in poses:
+            read = CameraPoseRead.model_validate(pose)
+            read.refs = sorted(by_pose.get(pose.uuid, []), key=lambda r: r.regime)
+            result[pose.uuid] = read
+        return result
+
+    async def list_camera_poses(
+        self,
+        source_uuid: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> List[CameraPoseRead]:
+        """Live (not dismissed) poses of a camera, oldest first, optionally only those overlapping a range."""
+        async with self._async_session_maker() as session:
+            stmt = select(CameraPose.uuid).where(
+                CameraPose.source_uuid == source_uuid, CameraPose.merged_into.is_(None)
+            )
+            if end is not None:
+                stmt = stmt.where(CameraPose.started_at < ensure_utc(end))
+            if start is not None:
+                stmt = stmt.where(or_(CameraPose.ended_at.is_(None), CameraPose.ended_at > ensure_utc(start)))
+            uuids = list((await session.exec(stmt)).all())
+            reads = await self._camera_pose_reads(session, uuids)
+        return sorted(reads.values(), key=lambda p: p.started_at)
+
+    async def current_camera_pose(self, source_uuid: str) -> Optional[CameraPoseRead]:
+        async with self._async_session_maker() as session:
+            uuid = (
+                await session.exec(
+                    select(CameraPose.uuid)
+                    .where(CameraPose.source_uuid == source_uuid, CameraPose.merged_into.is_(None))
+                    .order_by(CameraPose.started_at.desc())
+                    .limit(1)
+                )
+            ).first()
+            if uuid is None:
+                return None
+            return (await self._camera_pose_reads(session, [uuid])).get(uuid)
+
+    async def get_camera_pose_ref(self, pose_uuid: str, regime: Optional[str] = None) -> Optional[CameraPoseRef]:
+        """A pose's reference frame; with no regime, the day one if there is one."""
+        async with self._async_session_maker() as session:
+
+            async def _lookup(uuid: str) -> Optional[CameraPoseRef]:
+                rows = (await session.exec(select(CameraPoseRef).where(CameraPoseRef.pose_uuid == uuid))).all()
+                if regime:
+                    return next((r for r in rows if r.regime == regime), None)
+                return sorted(rows, key=lambda r: (r.regime != "day", r.regime))[0] if rows else None
+
+            aliases = await self._pose_aliases(session, {pose_uuid})
+            return await _lookup(aliases.get(pose_uuid, pose_uuid))
+
+    async def put_camera_pose_ref(
+        self, pose_uuid: str, regime: str, jpeg: bytes, width: int, height: int, captured_at: datetime
+    ) -> bool:
+        async with self._async_session_maker() as session:
+            aliases = await self._pose_aliases(session, {pose_uuid})
+            pose_uuid = aliases.get(pose_uuid, pose_uuid)
+            if await session.get(CameraPose, pose_uuid) is None:
+                return False
+            row = await session.get(CameraPoseRef, (pose_uuid, regime))
+            if row is None:
+                row = CameraPoseRef(pose_uuid=pose_uuid, regime=regime, jpeg=jpeg, captured_at=captured_at)
+            row.jpeg = jpeg
+            row.width = int(width)
+            row.height = int(height)
+            row.captured_at = captured_at
+            session.add(row)
+            await session.commit()
+            return True
+
+    async def _rekey_presence(
+        self, session: Any, source_uuid: str, from_pose: str, to_pose: str, since: Optional[datetime]
+    ) -> None:
+        path_stmt = (
+            sa_update(PresencePath)
+            .where(PresencePath.source_uuid == source_uuid, PresencePath.pose_uuid == from_pose)
+            .values(pose_uuid=to_pose)
+        )
+        heat_stmt = select(PresenceHeatmap).where(
+            PresenceHeatmap.source_uuid == source_uuid, PresenceHeatmap.pose_uuid == from_pose
+        )
+        if since is not None:
+            path_stmt = path_stmt.where(PresencePath.started_at >= since)
+            heat_stmt = heat_stmt.where(PresenceHeatmap.bucket_start >= since)
+        await session.exec(path_stmt)
+        rows = (await session.exec(heat_stmt)).all()
+        moved = [
+            (r.label_uuid, r.bucket_start, r.bucket_s, presence_codec.decode_grid(r.grid), r.total_s) for r in rows
+        ]
+        for r in rows:
+            await session.delete(r)
+        await session.flush()
+        for label_uuid, bucket_start, bucket_s, grid, total_s in moved:
+            await self._add_heatmap(session, source_uuid, label_uuid, to_pose, bucket_start, bucket_s, grid, total_s)
+
+    async def open_camera_pose(
+        self,
+        source_uuid: str,
+        started_at: datetime,
+        detection: Dict[str, Any],
+        ref: Optional[Tuple[str, bytes, int, int]] = None,
+    ) -> CameraPoseRead:
+        """Start a new pose for a camera, closing the current one at `started_at`.
+
+        Data already recorded under the old pose from the start of `started_at`'s hour
+        on moves to the new one: a move is confirmed some minutes after it happened, and
+        what the watcher wrote in between belongs to the new view.
+        """
+        started_at = ensure_utc(started_at)
+        async with self._async_session_maker() as session:
+            previous = (
+                await session.exec(
+                    select(CameraPose)
+                    .where(CameraPose.source_uuid == source_uuid, CameraPose.merged_into.is_(None))
+                    .order_by(CameraPose.started_at.desc())
+                    .limit(1)
+                )
+            ).first()
+            pose = CameraPose(source_uuid=source_uuid, started_at=started_at, detection_json=dict(detection or {}))
+            session.add(pose)
+            await session.flush()
+            if previous is not None:
+                previous.ended_at = started_at
+                session.add(previous)
+                since = datetime.fromtimestamp(
+                    presence_codec.bucket_floor(started_at.timestamp(), presence_codec.HOURLY_BUCKET_S), timezone.utc
+                )
+                await self._rekey_presence(session, source_uuid, previous.uuid, pose.uuid, since)
+            if ref is not None:
+                regime, jpeg, width, height = ref
+                session.add(
+                    CameraPoseRef(
+                        pose_uuid=pose.uuid,
+                        regime=regime,
+                        jpeg=jpeg,
+                        width=int(width),
+                        height=int(height),
+                        captured_at=started_at,
+                    )
+                )
+            await session.commit()
+            return (await self._camera_pose_reads(session, [pose.uuid]))[pose.uuid]
+
+    async def dismiss_camera_pose(self, pose_uuid: str) -> Optional[CameraPoseRead]:
+        """Undo a detected move: fold this pose into the one before it. Returns the surviving pose.
+
+        The dismissed pose's reference frames replace the survivor's, since the user has
+        just said that view is the same position — keeping the old ones would detect the
+        same "move" again on the next check.
+        """
+        async with self._async_session_maker() as session:
+            pose = await session.get(CameraPose, pose_uuid)
+            if pose is None or pose.merged_into:
+                return None
+            previous = (
+                await session.exec(
+                    select(CameraPose)
+                    .where(
+                        CameraPose.source_uuid == pose.source_uuid,
+                        CameraPose.merged_into.is_(None),
+                        CameraPose.started_at < pose.started_at,
+                    )
+                    .order_by(CameraPose.started_at.desc())
+                    .limit(1)
+                )
+            ).first()
+            if previous is None:
+                raise ValueError("This is the camera's first position; there is nothing to merge it into")
+            previous.ended_at = pose.ended_at
+            pose.merged_into = previous.uuid
+            session.add_all([previous, pose])
+            for ref in (await session.exec(select(CameraPoseRef).where(CameraPoseRef.pose_uuid == pose.uuid))).all():
+                existing = await session.get(CameraPoseRef, (previous.uuid, ref.regime))
+                if existing is not None:
+                    await session.delete(existing)
+                    await session.flush()
+                session.add(
+                    CameraPoseRef(
+                        pose_uuid=previous.uuid,
+                        regime=ref.regime,
+                        jpeg=ref.jpeg,
+                        width=ref.width,
+                        height=ref.height,
+                        captured_at=ref.captured_at,
+                    )
+                )
+            await session.exec(
+                sa_update(CameraPose).where(CameraPose.merged_into == pose.uuid).values(merged_into=previous.uuid)
+            )
+            await self._rekey_presence(session, pose.source_uuid, pose.uuid, previous.uuid, None)
+            await session.commit()
+            return (await self._camera_pose_reads(session, [previous.uuid]))[previous.uuid]
+
+    # retention
+
+    async def rollup_presence_heatmaps(self, before: datetime, batch: int = 2000) -> int:
+        """Fold hourly buckets that started before `before` into daily ones. Returns hourly rows folded."""
+        before = ensure_utc(before)
+        folded = 0
+        while True:
+            async with self._async_session_maker() as session:
+                rows = (
+                    await session.exec(
+                        select(PresenceHeatmap)
+                        .where(
+                            PresenceHeatmap.bucket_s == presence_codec.HOURLY_BUCKET_S,
+                            PresenceHeatmap.bucket_start < before,
+                        )
+                        .limit(batch)
+                    )
+                ).all()
+                if not rows:
+                    return folded
+                daily: Dict[Tuple[str, str, str, datetime], List[Any]] = {}
+                for r in rows:
+                    day = datetime.fromtimestamp(
+                        presence_codec.bucket_floor(
+                            ensure_utc(r.bucket_start).timestamp(), presence_codec.DAILY_BUCKET_S
+                        ),
+                        timezone.utc,
+                    )
+                    key = (r.source_uuid, r.label_uuid, r.pose_uuid, day)
+                    acc = daily.setdefault(key, [presence_codec.empty_grid(), 0.0])
+                    acc[0] += presence_codec.decode_grid(r.grid)
+                    acc[1] += float(r.total_s or 0.0)
+                    await session.delete(r)
+                await session.flush()
+                for (source_uuid, label_uuid, pose_uuid, day), (grid, total) in daily.items():
+                    await self._add_heatmap(
+                        session, source_uuid, label_uuid, pose_uuid, day, presence_codec.DAILY_BUCKET_S, grid, total
+                    )
+                await session.commit()
+                folded += len(rows)
+
+    async def prune_presence_paths(self, before: datetime) -> int:
+        async with self._async_session_maker() as session:
+            result = await session.exec(delete(PresencePath).where(PresencePath.started_at < ensure_utc(before)))
+            await session.commit()
+            return result.rowcount or 0

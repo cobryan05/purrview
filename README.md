@@ -715,6 +715,25 @@ and it shows up in the Events pane as something to fix.
  Home Assistant let us know when it's been too long since the last time she used the litter and must
  be escorted.*
 
+### Location history
+
+PurrView can record where each subject goes on each camera, and draw it as a
+heatmap over the camera's view with the paths it walked on top. Turn it on per
+watcher: open the watcher and tick the subjects under **Location history**. Only
+the subjects you tick are recorded. How long the data is kept is set under
+Settings → Location History.
+
+You can see it in two places. In the app, Cameras → Activity shows it with a
+replay that plays a range's paths back in time order. In Home Assistant, the
+integration's location history card shows it for the last day, week, 30 days or
+90 days. If a camera was moved during the range, each camera position is shown
+separately, because the two views don't line up.
+
+![A location heatmap with walked paths over a camera's view](docs/screenshots/screen14.webp)
+
+*One cat in the office: warm patches where she spends her time, and the paths
+she walked between them.*
+
 ### What gets an entity
 
 Four tiers, each answering a different question. The first three are published
@@ -812,6 +831,136 @@ entities:
   - sensor.kitty_cat_using_litter_box
 ```
 
+#### Stacked day / week / month / year tabs with ApexCharts
+
+The built-in card draws one bar per entity side by side. For one stacked bar per
+bucket, split by cat or by camera, and a tab per time range, use
+[`apexcharts-card`](https://github.com/RomRider/apexcharts-card). It reads the
+same long-term statistics, so the year tab is complete from the day the entities
+first appeared.
+
+![Daily litter box and water visits for a month, stacked by cat and by camera](docs/screenshots/screen13.webp)
+
+*The month tab: litter box visits by cat and by litter box, and water visits by
+cat.*
+
+1. **Install the card.** HACS → search *apexcharts-card* → Download, then reload
+   the browser. HACS registers the resource for you.
+2. **Add the templates.** Open the dashboard, click ✏️ (edit), then ⋮ →
+   **Raw configuration editor**. Paste this at the top level, above `views:`
+   and not indented under it. Every tab then shares one definition:
+
+   ```yaml
+   apexcharts_card_templates:
+     purrview_counts:
+       stacked: true
+       update_interval: 15 min
+       apex_config:
+         chart: { height: 250px }
+         yaxis: { min: 0, forceNiceScale: true, decimalsInFloat: 0 }
+       all_series_config:
+         type: column
+         stack_group: total
+         show: { extremas: false, legend_value: false }
+     purrview_counts_day:          # 24 hourly bars
+       config_templates: purrview_counts
+       graph_span: 24h
+       span: { end: hour }
+       all_series_config:
+         statistics: { type: change, period: hour, align: start }
+         transform: "return (x < 0 || x > 300) ? null : x;"
+     purrview_counts_week:         # 28 six-hour bars
+       config_templates: purrview_counts
+       graph_span: 7d
+       span: { end: day }
+       all_series_config:
+         statistics: { type: change, period: hour, align: start }
+         transform: "return (x < 0 || x > 300) ? null : x;"
+         group_by: { func: sum, duration: 6h, fill: zero }
+     purrview_counts_month:        # 30 daily bars
+       config_templates: purrview_counts
+       graph_span: 30d
+       span: { end: day }
+       all_series_config:
+         statistics: { type: change, period: day, align: start }
+         transform: "return (x < 0 || x > 1000) ? null : x;"
+     purrview_counts_year:         # 52 weekly bars
+       config_templates: purrview_counts
+       graph_span: 365d
+       span: { end: week }
+       all_series_config:
+         statistics: { type: change, period: day, align: start }
+         transform: "return (x < 0 || x > 1000) ? null : x;"
+         group_by: { func: sum, duration: 1w, fill: zero }
+   ```
+
+3. **Find your entity ids.** They are built from your own label, rule and camera
+   names, so the ones below are examples. Settings → Developer tools → **States**,
+   and filter on the rule name (`using_litter_box`, say). Two kinds go on these
+   charts:
+
+   - **Per cat**: `sensor.<label>_<rule>`, such as
+     `sensor.kitty_cat_using_litter_box`. One per label that publishes to Home
+     Assistant.
+   - **Per camera**: `sensor.<camera>_<rule>_count`, such as
+     `sensor.laundry_cat_using_litter_box_count`.
+
+4. **Add a tab per range.** This is the week tab. Paste it as a new entry in the
+   dashboard's existing `views:` list, below the tabs you already have. Then
+   paste it three more times and change `_week` to `_day`, `_month` and `_year`
+   in `title`, `path` and every `config_templates`:
+
+   ```yaml
+     - title: Week
+       path: purrview-week
+       panel: true
+       cards:
+         - type: vertical-stack
+           cards:
+             - type: custom:apexcharts-card
+               config_templates: purrview_counts_week
+               header: { title: Litter (by cat), show: true }
+               series:
+                 - { entity: sensor.kitty_cat_using_litter_box, name: Kitty, color: purple }
+                 - { entity: sensor.mina_cat_using_litter_box, name: Mina, color: orange }
+             - type: custom:apexcharts-card
+               config_templates: purrview_counts_week
+               header: { title: Litter (by camera), show: true }
+               series:
+                 - { entity: sensor.laundry_cat_using_litter_box_count, name: Laundry, color: blue }
+                 - { entity: sensor.basement_cat_using_litter_box_count, name: Basement, color: red }
+             - type: custom:apexcharts-card
+               config_templates: purrview_counts_week
+               header: { title: Cats seen (by camera), show: true }
+               series:
+                 - { entity: sensor.laundry_cat_present_count, name: Laundry, color: blue }
+                 - { entity: sensor.kitchen_cat_present_count, name: Kitchen, color: green }
+   ```
+
+   Add a pair of cards like the first two for each other rule you care about,
+   such as drinking or eating. If you also have a generic `cat` label for cats
+   the model cannot tell apart, add its `sensor.cat_<rule>` to the per-cat
+   chart as an *Unidentified* series.
+
+Why the templates look the way they do:
+
+- **`stack_group`** is required. With `stacked: true` and no `stack_group`,
+  apexcharts-card 2.x puts each series in its own group and draws the bars side
+  by side.
+- **Do not set `yaxis:` on the card.** The card's own `yaxis` scales to the
+  tallest single series, not to the stack total, so tall stacks are cut off
+  flat. Set the axis through `apex_config.yaxis` as above.
+- **`transform`** removes counter-reset artefacts. When a count drops and climbs
+  back, for example while PurrView restarts, Home Assistant books the whole
+  lifetime total as one bucket's change. That shows up as a single bar in the
+  thousands, sometimes with a negative bar beside it. The thresholds (300 per
+  hour, 1000 per day) are well above a normal count. If a real bar ever goes
+  missing on a busy camera, raise them.
+- **The week and year tabs regroup finer statistics** (`group_by` over hourly or
+  daily rows). Home Assistant only stores hour, day, week and month rows, and
+  6-hour bars read better than 7 daily ones. Filtering before grouping also
+  keeps a reset spike from hiding inside a weekly sum.
+
 #### A number you can automate on
 
 A graph is for you to look at. For an automation, a gauge, or a badge — "alert me
@@ -886,7 +1035,9 @@ hourly statistics and can bucket them that way.
 - **A count can go down once, legitimately.** `total_increasing` is the right class
   because it tolerates that: deleting a pile of events in the app lowers the total,
   and Home Assistant treats the drop as a meter reset rather than a huge negative
-  spike.
+  spike. The catch is a drop that climbs straight back, as can happen across a
+  restart: the new total is then booked as one bucket's change, a single bar in
+  the thousands. The ApexCharts templates above filter those out.
 
 Not every PurrView sensor is a counter. `tracked objects`, `last duration` and
 `peak confidence` are `measurement` sensors: their statistics are mean, min and

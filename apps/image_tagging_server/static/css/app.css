@@ -8655,6 +8655,24 @@ progress.progress-indeterminate:indeterminate {
   background-size: 0.6rem auto;
 }
 
+/* One line, like the selects beside it: a stacked label would make the summary line
+   taller than the density tests allow. */
+.watch-rule-summary__still {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.2rem;
+  margin: 0;
+  font-size: var(--text-xs);
+}
+.watch-rule-summary__still[hidden] { display: none; }
+.watch-rule-summary__still input {
+  width: 3.6rem;
+  margin: 0;
+  padding: 0 0.3rem;
+  height: auto;
+  font-size: var(--text-xs);
+}
+
 /* The `(?)` beside a trigger whose list is constrained by the action kind. */
 .watch-action-trigger-help {
   display: inline-flex;
@@ -10142,4 +10160,230 @@ progress.progress-indeterminate:indeterminate {
   .busy-indicator__stripe::after {
     animation: status-loading-pulse 1.1s ease-in-out infinite;
   }
+}
+
+/* ── Cameras › Activity: heatmaps and paths over a camera's reference frame ── */
+.activity {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.activity__toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding-bottom: var(--space-1);
+}
+
+.activity__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.activity__toggle input[type="checkbox"] {
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.activity__notices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.activity__notices:empty {
+  display: none;
+}
+
+.activity__notice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+
+.activity__notice-btn,
+.activity__pose,
+.activity__pose-dismiss {
+  width: auto;
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.activity__poses {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.activity__pose-dismiss {
+  font-size: var(--text-xs);
+  margin-right: var(--space-3);
+}
+
+.activity__summary {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.activity__capped {
+  color: var(--color-warning, #b26a00);
+  margin-top: 2px;
+}
+
+.activity__stage {
+  position: relative;
+  width: 100%;
+  max-width: 1280px;
+  aspect-ratio: 16 / 9;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.activity__frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  /* Dimmed so the overlay, not the room, carries the contrast. */
+  filter: brightness(0.55) saturate(0.6);
+}
+
+.activity__overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.activity__tooltip {
+  position: absolute;
+  pointer-events: none;
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.activity__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.activity__legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.activity__legend-bar {
+  display: inline-block;
+  width: 120px;
+  height: 8px;
+  border-radius: var(--radius-full);
+}
+
+.activity__legend-bar--heat {
+  background: linear-gradient(to right, rgba(255, 140, 40, 0.15), rgba(255, 196, 40, 0.95));
+}
+
+.activity__legend-bar--paths {
+  background: linear-gradient(to right, rgba(27, 100, 190, 0.5), rgb(204, 227, 253));
+}
+
+.activity__replay-btn {
+  width: auto;
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.activity__replay {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-width: 1280px;
+}
+
+.activity__replay[hidden] {
+  display: none;
+}
+
+.activity__replay-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.activity__replay-play {
+  width: 2.75rem;
+  margin: 0;
+  padding: var(--space-1) 0;
+}
+
+.activity__replay-clock {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.activity__replay-moving {
+  color: var(--text-muted);
+}
+
+.activity__replay-spacer {
+  flex: 1;
+}
+
+.activity__replay-speed {
+  width: auto;
+  margin: 0;
+  padding-top: var(--space-1);
+  padding-bottom: var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.activity__replay-track {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Inset by about a thumb radius so a tick sits under the thumb at the same moment. */
+.activity__replay-ticks {
+  width: calc(100% - 1.25rem);
+  height: 10px;
+  margin: 0 0.625rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+
+.activity__replay-scrub {
+  margin: 0;
+}
+
+.activity__legend-bar--replay {
+  width: 40px;
+  background: rgb(70, 225, 255);
+  box-shadow: 0 0 6px rgba(70, 225, 255, 0.8);
 }

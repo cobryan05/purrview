@@ -589,7 +589,7 @@ class TestRecordClipAction:
         assert result.ok is False
 
 
-def _fake_concat(parts, dest, max_length_s=None):
+def _fake_concat(parts, dest, max_length_s=None, contiguous=None):
     """Stand-in for `concat_parts`, matching the one behaviour callers depend on.
 
     The real function creates its own parent directory. A double that does not looks
@@ -630,7 +630,7 @@ class TestRecordClipFromDrainedChunks:
     async def test_chunks_are_concatenated_with_the_tail(self, tmp_path, monkeypatch):
         joined = {}
 
-        def fake_concat(parts, dest, max_length_s=None):
+        def fake_concat(parts, dest, max_length_s=None, contiguous=None):
             joined["parts"] = list(parts)
             joined["maxLength"] = max_length_s
             Path(dest).parent.mkdir(parents=True, exist_ok=True)

@@ -935,6 +935,10 @@ export async function init() {
       await renderLive({ target: 'nvr-live-box' });
     } else if (tabName === 'tab-nvr-events') {
       await renderEvents({ target: 'nvr-events-box' });
+    } else if (tabName === 'tab-nvr-activity') {
+      // Lazy for the same reason as Events: nobody who stays on Live should pay for it.
+      const { renderActivity } = await import('/app-static/js/app/nvr/activity/main.js');
+      await renderActivity({ target: 'nvr-activity-box' });
     }
   });
 

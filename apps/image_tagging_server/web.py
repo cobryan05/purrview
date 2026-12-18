@@ -123,6 +123,11 @@ STORAGE_PROXY = ReverseProxy(
     port=APPS_CONFIG[APPS.DB_SERVER].port,
     path="/api/storage",
 )
+PRESENCE_PROXY = ReverseProxy(
+    host=APPS_CONFIG[APPS.DB_SERVER].host,
+    port=APPS_CONFIG[APPS.DB_SERVER].port,
+    path="/api/presence",
+)
 
 
 class TestServerPayload(BaseModel):
@@ -674,6 +679,16 @@ class WebApp:
             # so the method list here is part of the API's surface, not a detail —
             # keep it in step with what `/api/watch-events*` actually exposes.
             return await WATCH_EVENTS_PROXY.handle_request(path, request)
+
+        @self._app.api_route(
+            "/api/presence/{path:path}",
+            methods=["GET", "POST"],
+        )
+        async def proxy_presence(request: Request, path: str):
+            # The browser reads heatmaps, paths and camera positions, and may dismiss a
+            # detected move (POST). Recording and pose writes come from the watcher,
+            # which talks to db_server directly.
+            return await PRESENCE_PROXY.handle_request(path, request)
 
         @self._app.api_route(
             "/api/event-blips/{path:path}",

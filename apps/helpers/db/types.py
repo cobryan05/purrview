@@ -2155,6 +2155,11 @@ class InteractionRule(SQLModel, table=True):
     # change — a noisy IR camera needs a higher sensitivity *and* the same area, and one
     # number cannot say both. 0 means "use the default" (see `watch.motion`).
     motion_sensitivity: float = Field(default=0.0)
+    # Seconds a subject box may sit in one spot before the rule stops seeing it there;
+    # 0 disables. See `apps.helpers.watch.stationary`.
+    stationary_ignore_after_s: float = Field(
+        default=0.0, sa_column=Column(sa.Float(), nullable=False, server_default=sa.text("0"))
+    )
     # Whether the event spans the predicate or is an impulse at one of its edges. See
     # `RuleTrigger`; `server_default` so the created and migrated schemas agree, and so
     # every rule written before this column existed keeps the only behaviour it had.
@@ -2280,6 +2285,10 @@ class WatchProfile(TimestampModel, table=True):
     # JSON rather than a column each: ten tuning knobs would be ten columns that nothing
     # ever filters or sorts on, and they are read as one bundle or not at all.
     blip_thresholds_json: Dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    # Labels whose on-screen position is recorded for heatmaps and paths — see
+    # `PresenceHeatmap`. Opt-in because the tracker also follows furniture all day.
+    heatmap_label_uuids_json: List[str] = Field(default_factory=list, sa_column=Column(JSON))
+    heatmap_include_descendants: bool = Field(default=True)
     sources: List[WatchProfileSource] = Relationship(
         back_populates="profile",
         sa_relationship_kwargs={"cascade": "all, delete-orphan", "order_by": "WatchProfileSource.order"},
@@ -2748,6 +2757,7 @@ class InteractionRuleRead(OrmModel):
     threshold: float = 0.5
     margin: float = 0.0
     motion_sensitivity: float = 0.0
+    stationary_ignore_after_s: float = 0.0
     trigger: str = RuleTrigger.WHILE.value
     event_granularity: str = EventGranularity.SUBJECT.value
     min_duration_s: float = 2.0
@@ -2782,6 +2792,7 @@ class InteractionRuleWrite(ApiModel):
     # mean something. 1.0 demands a full black-to-white swing on a pixel and can never
     # fire; 0 is not "most sensitive" but "use the default", so the floor is above it.
     motion_sensitivity: float = Field(default=0.0, ge=0.0, le=1.0)
+    stationary_ignore_after_s: float = Field(default=0.0, ge=0.0)
     trigger: RuleTrigger = RuleTrigger.WHILE
     event_granularity: EventGranularity = EventGranularity.SUBJECT
     min_duration_s: float = 2.0
@@ -2949,6 +2960,8 @@ class WatchProfileRead(OrmModel):
     default_manual_recording_s: float = 300.0
     blip_analysis_enabled: bool = True
     blip_thresholds_json: Dict[str, Any] = Field(default_factory=dict)
+    heatmap_label_uuids_json: List[str] = Field(default_factory=list)
+    heatmap_include_descendants: bool = True
     sources: List[WatchProfileSourceRead] = Field(default_factory=list)
     rules: List[InteractionRuleRead] = Field(default_factory=list)
     actions: List[WatchActionRead] = Field(default_factory=list)
@@ -2968,6 +2981,16 @@ class WatchProfileRead(OrmModel):
         """
         return {} if v is None else v
 
+    @field_validator("heatmap_label_uuids_json", mode="before")
+    @classmethod
+    def _null_list_is_empty(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+    @field_validator("heatmap_include_descendants", mode="before")
+    @classmethod
+    def _null_bool_is_default(cls, v: Any) -> Any:
+        return True if v is None else v
+
 
 class WatchProfileCreate(ApiModel):
     name: str
@@ -2982,6 +3005,8 @@ class WatchProfileCreate(ApiModel):
     default_manual_recording_s: float = 300.0
     blip_analysis_enabled: bool = True
     blip_thresholds_json: Dict[str, Any] = Field(default_factory=dict)
+    heatmap_label_uuids_json: List[str] = Field(default_factory=list)
+    heatmap_include_descendants: bool = True
     sources: List[WatchProfileSourceWrite] = Field(default_factory=list)
     rules: List[InteractionRuleWrite] = Field(default_factory=list)
     actions: List[WatchActionWrite] = Field(default_factory=list)
@@ -3007,6 +3032,8 @@ class WatchProfileUpdate(ApiModel):
     default_manual_recording_s: Optional[float] = None
     blip_analysis_enabled: Optional[bool] = None
     blip_thresholds_json: Optional[Dict[str, Any]] = None
+    heatmap_label_uuids_json: Optional[List[str]] = None
+    heatmap_include_descendants: Optional[bool] = None
     # None = no change; [] = remove all.
     sources: Optional[List[WatchProfileSourceWrite]] = None
     rules: Optional[List[InteractionRuleWrite]] = None
@@ -3168,3 +3195,178 @@ class RecordingRead(OrmModel):
         not a reason to refuse to show someone their video.
         """
         return {} if v is None else v
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Presence history — where on screen a subject spent its time (heatmaps) and the
+# routes it took (paths), per camera position. See apps/helpers/presence/.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class CameraPose(SQLModel, table=True):
+    """One physical position of a camera, from when it was first seen there until it moved.
+
+    Heatmaps and paths are in normalised frame coordinates, which only mean something
+    against the view they were recorded from: a camera knocked twenty degrees sideways
+    keeps reporting "top-left" for a different patch of floor. Every presence row is
+    therefore tagged with the pose it was recorded under, and a read that spans two poses
+    returns them as separate segments rather than one smeared map.
+
+    `merged_into` marks a detected move the user dismissed as false. The row is kept, not
+    deleted, because a running watcher may still be tagging writes with its uuid; reads
+    and writes resolve through it.
+    """
+
+    __tablename__ = "camera_poses"
+    __table_args__ = (sa.Index("ix_camera_poses_source_started", "source_uuid", "started_at"),)
+    uuid: str = Field(default_factory=lambda: str(uuid4()), primary_key=True)
+    source_uuid: str = Field(foreign_key="sources.uuid", ondelete="CASCADE")
+    started_at: datetime = Field(sa_type=UtcDateTime())
+    ended_at: Optional[datetime] = Field(default=None, sa_type=UtcDateTime())
+    #: What the comparison measured when this pose was opened by a detected move:
+    #: `{"reason": "moved"|"initial", "shiftPct": .., "scale": .., "rotationDeg": ..}`.
+    detection_json: Dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    merged_into: Optional[str] = Field(default=None)
+
+
+class CameraPoseRef(SQLModel, table=True):
+    """A reference frame for one pose, per lighting regime.
+
+    Two regimes because an IR night picture and a colour day picture of the same room
+    share too few features to match reliably; comparing like with like is what keeps
+    every dusk from reading as a move. Also the background the Activity view draws a
+    heatmap over, so it shows the room as it was during that pose.
+    """
+
+    __tablename__ = "camera_pose_refs"
+    pose_uuid: str = Field(foreign_key="camera_poses.uuid", primary_key=True, ondelete="CASCADE")
+    regime: str = Field(primary_key=True)
+    captured_at: datetime = Field(sa_type=UtcDateTime())
+    width: int = 0
+    height: int = 0
+    jpeg: bytes = Field(sa_column=Column(sa.LargeBinary, nullable=False))
+
+
+class PresenceHeatmap(SQLModel, table=True):
+    """Seconds a label spent in each grid cell of one camera, over one time bucket.
+
+    `grid` is a zlib'd float32 `GRID_H × GRID_W` array (`apps.helpers.presence.codec`).
+    Hourly buckets are rolled into daily ones once they age past the hourly retention,
+    so a range query sums whichever buckets cover it; the two sizes never overlap for the
+    same hours.
+
+    `pose_uuid` is `""` when the watcher had no pose for the source yet. No FK on it or
+    on `label_uuid`, for the reasons on `WatchEventLabel`.
+    """
+
+    __tablename__ = "presence_heatmaps"
+    __table_args__ = (sa.Index("ix_presence_heatmaps_label_bucket", "label_uuid", "bucket_start"),)
+    source_uuid: str = Field(foreign_key="sources.uuid", primary_key=True, ondelete="CASCADE")
+    label_uuid: str = Field(primary_key=True)
+    pose_uuid: str = Field(default="", primary_key=True)
+    bucket_start: datetime = Field(sa_type=UtcDateTime(), primary_key=True)
+    bucket_s: int = Field(primary_key=True)
+    total_s: float = 0.0
+    grid: bytes = Field(sa_column=Column(sa.LargeBinary, nullable=False))
+
+
+class PresencePath(SQLModel, table=True):
+    """One simplified route a tracked subject took across one camera.
+
+    A point is kept when the subject moved a meaningful distance or a dwell interval
+    passed, so a sleeping cat costs a point a minute rather than one per frame. Long
+    tracks are cut into segments so a crash loses at most one segment.
+    """
+
+    __tablename__ = "presence_paths"
+    __table_args__ = (
+        sa.Index("ix_presence_paths_label_started", "label_uuid", "started_at"),
+        sa.Index("ix_presence_paths_source_started", "source_uuid", "started_at"),
+    )
+    uuid: str = Field(default_factory=lambda: str(uuid4()), primary_key=True)
+    source_uuid: str = Field(foreign_key="sources.uuid", ondelete="CASCADE")
+    label_uuid: str
+    pose_uuid: str = Field(default="")
+    started_at: datetime = Field(sa_type=UtcDateTime())
+    ended_at: datetime = Field(sa_type=UtcDateTime())
+    point_count: int = 0
+    points: bytes = Field(sa_column=Column(sa.LargeBinary, nullable=False))
+
+
+class HeatmapBucketWrite(ApiModel):
+    source_uuid: str
+    label_uuid: str
+    pose_uuid: str = ""
+    bucket_start: datetime
+    bucket_s: int = 3600
+    total_s: float
+    #: base64 of the zlib'd float32 grid — see `apps.helpers.presence.codec.encode_grid`.
+    grid_b64: str
+
+
+class PresencePathWrite(ApiModel):
+    source_uuid: str
+    label_uuid: str
+    pose_uuid: str = ""
+    started_at: datetime
+    ended_at: datetime
+    #: base64 of the packed points — see `apps.helpers.presence.codec.encode_points`.
+    points_b64: str
+
+
+class CameraPoseRefRead(OrmModel):
+    regime: str
+    captured_at: datetime
+    width: int = 0
+    height: int = 0
+
+
+class CameraPoseRead(OrmModel):
+    uuid: str
+    source_uuid: str
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    detection_json: Dict[str, Any] = Field(default_factory=dict)
+    merged_into: Optional[str] = None
+    refs: List[CameraPoseRefRead] = Field(default_factory=list)
+
+    @field_validator("detection_json", mode="before")
+    @classmethod
+    def _null_json_is_empty(cls, v: Any) -> Any:
+        return {} if v is None else v
+
+
+class HeatmapSegmentRead(ApiModel):
+    """The summed heatmap for one pose inside the requested range."""
+
+    pose_uuid: str
+    pose: Optional[CameraPoseRead] = None
+    grid_w: int
+    grid_h: int
+    #: base64 of raw little-endian float32 seconds, row-major — no zlib, so the browser
+    #: can read it with a `Float32Array`.
+    grid_b64: str
+    total_s: float
+    first_bucket: Optional[datetime] = None
+    last_bucket: Optional[datetime] = None
+
+
+class PresencePathRead(ApiModel):
+    uuid: str
+    source_uuid: str
+    label_uuid: str
+    label_name: Optional[str] = None
+    pose_uuid: str = ""
+    started_at: datetime
+    ended_at: datetime
+    #: `[seconds since started_at, x, y]`, x/y normalised 0–1.
+    points: List[List[float]] = Field(default_factory=list)
+    #: An event on the same camera whose recording overlaps this path, if any.
+    event_uuid: Optional[str] = None
+
+
+class PresenceSummaryRow(ApiModel):
+    source_uuid: str
+    label_uuid: str
+    label_name: Optional[str] = None
+    total_s: float

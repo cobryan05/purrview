@@ -37,8 +37,12 @@ def _frame(width, height, patches=()):
     return canvas
 
 
-def _has_colour(image, colour, tolerance=60):
-    """Whether any pixel is close to `colour`, allowing for JPEG ringing."""
+def _has_colour(image, colour, tolerance=120):
+    """Whether any pixel is close to `colour`, allowing for JPEG chroma blur.
+
+    `tolerance` is the summed per-channel BGR distance. A 2 px box stroke downscaled to
+    480 px and JPEG-encoded keeps almost no pixel within 60 of its colour.
+    """
     distance = np.abs(image.astype(np.int16) - np.array(colour, dtype=np.int16)).sum(axis=2)
     return bool((distance < tolerance).any())
 

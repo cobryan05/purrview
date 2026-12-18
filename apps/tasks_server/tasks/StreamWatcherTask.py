@@ -96,6 +96,7 @@ from apps.helpers.watch.rules import TRIGGER_ON_EXIT, RuleSpec, expand_descendan
 from apps.helpers.watch.scoping import FRAME_ANALYSED, action_applies, in_scope
 
 from ._filter_chain_runner import FilterChainRunner
+from ._presence_recorder import PresenceRecorder
 from ._watch_event_recorder import NullWatchEventRecorder, WatchEventRecorder
 from ._watch_pipeline import WatchPipeline, _format_duration, build_label_lifetimes, resolve_model_names
 from .ApplyFilterChainTask import _CLASSIFIER_KINDS, _HttpInferenceBackend, _read_model_kind
@@ -288,6 +289,7 @@ class StreamWatcherTask(Task):
         # needs the resolved profile uuid. `_open_event_uuids` used to live here as
         # unused scaffolding for exactly this job; the recorder owns that map now.
         self._recorder: WatchEventRecorder = _NULL_RECORDER
+        self._presence: Optional[PresenceRecorder] = None
         self._run_started_at: float = time.monotonic()
         self._label_ancestry: Dict[str, set] = {}
         # label_uuid → {"text": name, "color": color}. Inference returns a bare
@@ -1129,25 +1131,6 @@ class StreamWatcherTask(Task):
             instance_id=recording.instance_id,
         )
 
-    def _open_event_starts(self, pipeline: WatchPipeline) -> List[float]:
-        """Monotonic start of everything currently recording this source.
-
-        A manual recording is not one of the engine's events, so it is absent from
-        `open_events()` — and every per-pass service keyed off that list (the drain, the
-        ring hold, the live hold) would treat a camera recording by hand as idle: the
-        chunks are discarded, the ring's floor is released and an on-demand camera is
-        allowed to sleep, taking its MediaMTX path and buffer with it.
-        """
-        starts = [e["startedAt"] for e in pipeline.engine.open_events() if e.get("startedAt") is not None]
-        # getattr, as everywhere else that reads this: the tests build the class with
-        # `__new__`, and the live-preview endpoint reaches it during the PENDING window
-        # before `__init__` has run.
-        open_recordings: Dict[str, ManualRecording] = getattr(self, "_manual_open", None) or {}
-        recording = open_recordings.get(pipeline.source_uuid or "")
-        if recording is not None:
-            starts.append(recording.started_at)
-        return starts
-
     def _service_ring_hold(self, pipeline: WatchPipeline) -> None:
         """Hold the frame ring open across every event currently recording this source.
 
@@ -1173,7 +1156,7 @@ class StreamWatcherTask(Task):
         ring = self._frame_rings.get(pipeline.source_uuid or "")
         if ring is None:
             return
-        starts = self._open_event_starts(pipeline)
+        starts = self._clip_chunk_event_starts(pipeline)
         if not starts:
             ring.hold_from(None)
             return
@@ -1204,9 +1187,12 @@ class StreamWatcherTask(Task):
         awake forever — which costs far more here than a held ring, because an awake
         Ring camera raises no motion events at all. A rule's `max_duration_s` cap is
         what bounds a stuck event, and the hold expires with it.
+
+        Only events a clip will be cut from count: an event no clip action names has no
+        footage to lose, and a long one would keep the camera live for its whole length.
         """
         hold = getattr(pipeline.provider, "hold_live", None)
-        if hold is None or not self._open_event_starts(pipeline):
+        if hold is None or not self._clip_chunk_event_starts(pipeline):
             return
         hold()
 
@@ -1263,15 +1249,13 @@ class StreamWatcherTask(Task):
     def _clip_chunk_event_starts(self, pipeline: WatchPipeline) -> List[float]:
         """Monotonic starts of the open events a clip could actually be cut from.
 
-        Only these may arm the drain, and only these may set its window. An event whose
-        rule no clip action names is not entitled to chunks, so draining for it spools
-        full-rate video that is written, held for the life of the event and deleted
-        unread. A timelapse rule is the case that bites: `context.clip_chunks` is read by
-        the clip action alone, and timelapse events are the long ones — so one static
-        false positive becomes unbounded disk.
+        The one list every per-pass hold keys off: the drain, the ring hold and the live
+        hold. An event whose rule no clip action names has no footage to keep, and the
+        events no clip records are the long ones (state and timelapse rules), so holding
+        for them costs unbounded disk, memory, or an on-demand camera kept live.
 
-        A manual recording counts even though it is nobody's rule, for the same reason it
-        does in `_open_event_starts`: it cuts a real clip and needs the chunks.
+        A manual recording counts even though it is nobody's rule: it cuts a real clip,
+        and is absent from `open_events()`.
         """
         starts = [
             event["startedAt"]
@@ -1834,6 +1818,13 @@ class StreamWatcherTask(Task):
         self._status_msg = "Building pipelines"
         await self._build_pipelines(db_api_client)
 
+        self._presence = PresenceRecorder(
+            self._profile,
+            api_client_factory=self._manager.get_db_api_client,
+            ancestry=self._label_ancestry,
+            log=self.log,
+        )
+
         self._status_msg = "Loading actions"
         await self._build_actions(db_api_client)
 
@@ -1894,6 +1885,8 @@ class StreamWatcherTask(Task):
                 # for is a camera that has stopped producing frames, so the per-frame
                 # presence publish is precisely the thing that will not run.
                 self._expire_stale_presence(now)
+                # Starts background work only (flush, move checks, opt-in refresh).
+                self._presence.service(self._pipelines, now + self._wallclock_offset, self._is_watching)
                 # Fourth, and the same argument once more: a manual recording's cap is
                 # the user's only protection against recording until the disk fills, so
                 # a camera that fails mid-recording must still stop recording.
@@ -1962,6 +1955,10 @@ class StreamWatcherTask(Task):
             # Same reasoning, and same ordering: the closing edges above wrote their
             # sidecars out of these rings, so they are only dead weight afterwards.
             self._detection_tracks.clear()
+            try:
+                await self._presence.close()
+            except Exception:
+                logger.exception("Presence history: final flush failed")
 
         return {
             "eventsStarted": self._events_started,
@@ -2464,15 +2461,13 @@ class StreamWatcherTask(Task):
         # its own inference reuses this rather than re-encoding last_full_frame.
         pipeline.last_analysis_base64 = base64_img
 
-        # A fresh reading, not the `now` from before the fetch: a slow camera can make
-        # that stale by seconds, and these timestamps are what the clip window indexes.
-        #
-        # Kept, rather than re-read, because the detection track is stamped with it too
-        # (further down, after inference has run). It is the closest thing this loop has
-        # to "when this picture existed", and the boxes have to be filed against the
-        # same instant as the frame they describe — stamping them after inference would
-        # date every one of them by however long the model took.
-        arrived_at = time.monotonic()
+        # When the picture existed, which is what the clip window indexes and what the
+        # detection track is stamped with further down (after inference — stamping then
+        # would date every box by the model's latency). A buffering provider says when
+        # the frame came off the wire; it may have queued for a whole source interval
+        # since. Otherwise a fresh reading: the `now` from before the fetch can be
+        # seconds stale on a slow camera.
+        arrived_at = provided.captured_at if provided.captured_at is not None else time.monotonic()
         self._push_to_ring(pipeline, base64_img, arrived_at, full_res=provided.encoded_b64)
 
         # analysed.shape is (h, w, c); the detections must land in the same pixel
@@ -2547,6 +2542,9 @@ class StreamWatcherTask(Task):
             # advance that state several times for one frame.
             present = pipeline.presence_labels(now)
             self._note_presence(pipeline, now, present)
+            presence = getattr(self, "_presence", None)
+            if presence is not None:
+                presence.note_frame(pipeline, now + self._wallclock_offset)
             self._publish_bridge_presence(pipeline, now, present)
             self._publish_bridge_telemetry(pipeline, now)
 

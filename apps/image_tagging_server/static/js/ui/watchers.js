@@ -1840,6 +1840,8 @@ function buildRuleRow(rule, ctx) {
     for (const field of marginField) field.hidden = !usesMargin;
     // Sensitivity is meaningless without pixels to difference.
     for (const field of sensitivityField) field.hidden = !isMotion;
+    // Motion has no boxes to hold still.
+    for (const field of stillField) field.hidden = isMotion;
     // Nothing to drag for `present`, and nothing to *draw* for motion: the preview
     // modal is two boxes and a score, and motion has neither.
     previewBtn.hidden = isUnary;
@@ -1872,7 +1874,9 @@ function buildRuleRow(rule, ctx) {
   // exactly as long as its subject is there. See the caption's tooltip.
   const maxDuration = numberInput(rule.maxDurationS ?? 300, { step: '10', min: 0 });
   maxDuration.dataset.testid = 'watch-rule-max-duration';
-  for (const input of [threshold, margin, sensitivity, minDuration, rearm, maxDuration]) {
+  const still = numberInput(rule.stationaryIgnoreAfterS ?? 0, { step: '60', min: 0 });
+  still.dataset.testid = 'watch-rule-stationary-ignore';
+  for (const input of [threshold, margin, sensitivity, minDuration, rearm, maxDuration, still]) {
     input.addEventListener('input', ctx.onAnyChange);
   }
   const tuningFields = [
@@ -1928,9 +1932,14 @@ function buildRuleRow(rule, ctx) {
       + '0 means use the default (0.1).',
     ],
   ];
+  const stillHelp = 'Seconds a detected box may stay in one spot before this rule stops seeing it there, '
+    + 'so a coat rack mistaken for a person stops recording. Boxes anywhere else still '
+    + 'count, and the spot is forgotten once nothing has been seen there for as long. '
+    + 'A real subject standing still that long is ignored too. 0 never ignores.';
   const marginField = [];
   const sensitivityField = [];
   const maxDurationField = [];
+  const stillField = [];
   let thresholdField = null;
   let thresholdLabel = null;
   for (const [label, input, title] of tuningFields) {
@@ -2011,6 +2020,12 @@ function buildRuleRow(rule, ctx) {
   // numbers whose interaction nothing stated.
   const summary = el('div', 'watch-rule-summary');
   summary.append(ruleTrigger, ruleGranularity);
+  const stillWrap = el('label', 'watch-rule-summary__still');
+  stillWrap.append('ignore still after', still, 's');
+  stillWrap.title = stillHelp;
+  stillWrap.dataset.testid = 'watch-rule-stationary-ignore-field';
+  stillField.push(stillWrap);
+  summary.append(stillWrap);
   const summaryText = el('span', 'watch-rule-summary__text');
   summaryText.dataset.testid = 'watch-rule-summary';
   summary.append(summaryText);
@@ -2136,6 +2151,8 @@ function buildRuleRow(rule, ctx) {
         // 0 is a real value here ("never expire"), so it must not be coerced to the
         // default — `num` only falls back on a blank or unparseable field.
         maxDurationS: num(maxDuration, 300),
+        // Zero under motion, where the field is hidden — see `syncArity`.
+        stationaryIgnoreAfterS: isMotion ? 0 : num(still, 0),
       };
     },
   };
@@ -3003,12 +3020,49 @@ export async function renderWatchProfileManager({ target }) {
         + 'saved beside the clip. Findings show on the event, and the frames can be sent to '
         + 'training.';
 
+      // Opt-in, because the tracker also follows furniture all day and recording those
+      // would cost disk for a map nobody asked for. Read by the running watcher every
+      // few minutes, so a change here needs no restart.
+      let heatmapLabels = [...(profile?.heatmapLabelUuidsJson || [])];
+      let heatmapDescendants = profile ? profile.heatmapIncludeDescendants !== false : true;
+      const heatmapHost = el('span', 'watch-heatmap-labels');
+      heatmapHost.dataset.testid = 'watch-heatmap-labels';
+      const heatmapHelp =
+        'Record where these subjects are seen on each camera, for heatmaps and paths in '
+        + 'Cameras › Activity. Costs roughly 100 KB a day for a few cats; nothing for labels not '
+        + 'picked. Picking a parent like “Cat” records each cat under its own name.';
+      const heatmapDropdown = createMultiSelectDropdown({
+        label: '',
+        items: labelItems,
+        defaultSelected: heatmapLabels,
+        showModeToggle: false,
+        allowExclude: false,
+        searchable: true,
+        emptySummary: 'Off',
+        emptyText: '(no labels defined)',
+        filterKey: 'watch-heatmap-labels',
+        hierarchyToggle: {
+          label: 'Include child labels',
+          default: heatmapDescendants,
+          onChange: (value) => {
+            heatmapDescendants = value;
+            onAnyChange();
+          },
+        },
+        onChange: (selected) => {
+          heatmapLabels = selected;
+          onAnyChange();
+        },
+      });
+      heatmapHost.appendChild(heatmapDropdown.element);
+
       const trackingHead = sectionHeader('Tracking', addLifetimeBtn, SECTION_HELP.tracking);
       trackingHead.insertBefore(wfield('Tracker', trackerSel, { help: trackerSel.title }), addLifetimeBtn);
       trackingHead.insertBefore(
         wfield('Find tracking mistakes', analyseBlips, { help: analyseBlips.title }),
         addLifetimeBtn,
       );
+      trackingHead.insertBefore(wfield('Location history', heatmapHost, { help: heatmapHelp }), addLifetimeBtn);
 
       const trackerParamsHost = el('div', 'watch-tracker-params-host');
       const tuning = document.createElement('details');
@@ -3335,6 +3389,8 @@ export async function renderWatchProfileManager({ target }) {
           trackerTypename: trackerSel.value,
           trackerParamsJson: trackerParams?.getParams() || {},
           blipAnalysisEnabled: analyseBlips.checked,
+          heatmapLabelUuidsJson: heatmapLabels,
+          heatmapIncludeDescendants: heatmapDescendants,
           // Blank means "the default", which the backend's own field default already is —
           // so send nothing rather than 0, which the watcher would clamp back up and the
           // field would then redisplay as a number the user never typed.

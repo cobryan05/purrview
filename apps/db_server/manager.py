@@ -60,6 +60,7 @@ from apps.helpers.db.types import (
     BBoxConfidenceRange,
     BBoxUpdate,
     BufferMode,
+    CameraPoseRead,
     DatasetCreate,
     DatasetRead,
     DatasetUpdate,
@@ -67,6 +68,8 @@ from apps.helpers.db.types import (
     FilterChainCreate,
     FilterChainRead,
     FilterChainUpdate,
+    HeatmapBucketWrite,
+    HeatmapSegmentRead,
     ImageItemStatus,
     ImageLabelRead,
     ImageLabelWithFilename,
@@ -85,6 +88,9 @@ from apps.helpers.db.types import (
     ModelGroupCreate,
     ModelGroupRead,
     ModelGroupUpdate,
+    PresencePathRead,
+    PresencePathWrite,
+    PresenceSummaryRow,
     PreviewApplyResult,
     PreviewCandidate,
     PreviewCandidateBulkUpdate,
@@ -193,6 +199,13 @@ TIMELAPSE_MAX_TOTAL_MB_SETTING_KEY = "timelapse_max_total_mb"
 #: window mostly exists to keep the folder navigable. 0 or less disables either bound.
 DEFAULT_TIMELAPSE_RETENTION_DAYS = 14
 DEFAULT_TIMELAPSE_MAX_TOTAL_MB = 20480
+
+#: Hourly presence heatmaps older than this are folded into daily ones; paths older than
+#: their own setting are deleted. Zero or negative keeps everything.
+PRESENCE_HOURLY_DAYS_SETTING_KEY = "presence_hourly_days"
+PRESENCE_PATH_DAYS_SETTING_KEY = "presence_path_days"
+DEFAULT_PRESENCE_HOURLY_DAYS = 30
+DEFAULT_PRESENCE_PATH_DAYS = 30
 
 #: The action's registry key, spelled out rather than imported from the registry: this
 #: module reads action rows out of the database and never instantiates one.
@@ -537,6 +550,10 @@ class Manager:
             await self.prune_expired_timelapse()
         except Exception:
             logger.exception("Timelapse retention sweep failed")
+        try:
+            await self.prune_presence()
+        except Exception:
+            logger.exception("Presence retention sweep failed")
 
     async def _worker_task(self):
         """Periodic worker task that runs at regular intervals"""
@@ -6385,3 +6402,84 @@ class Manager:
                 logger.exception("apply_preview_run: thumbnail invalidation failed")
 
         return result
+
+    ################################################################################
+    # PRESENCE HISTORY (heatmaps, paths, camera poses)
+    ################################################################################
+
+    async def record_presence(
+        self, buckets: Sequence[HeatmapBucketWrite], paths: Sequence[PresencePathWrite]
+    ) -> Tuple[int, int]:
+        return await self._db_client.record_presence(buckets, paths)
+
+    async def _presence_labels(self, label_uuid: str, include_descendants: bool) -> List[str]:
+        if include_descendants:
+            return sorted(await self._db_client.expand_label_descendants([label_uuid]))
+        return [label_uuid]
+
+    async def presence_heatmap(
+        self, source_uuid: str, label_uuid: str, include_descendants: bool, start: datetime, end: datetime
+    ) -> List[HeatmapSegmentRead]:
+        labels = await self._presence_labels(label_uuid, include_descendants)
+        return await self._db_client.presence_heatmap(source_uuid, labels, start, end)
+
+    async def presence_paths(
+        self,
+        source_uuid: str,
+        label_uuid: str,
+        include_descendants: bool,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> List[PresencePathRead]:
+        labels = await self._presence_labels(label_uuid, include_descendants)
+        return await self._db_client.presence_paths(source_uuid, labels, start, end, limit)
+
+    async def presence_summary(self, start: datetime, end: datetime) -> List[PresenceSummaryRow]:
+        return await self._db_client.presence_summary(start, end)
+
+    async def list_camera_poses(
+        self, source_uuid: str, start: Optional[datetime], end: Optional[datetime]
+    ) -> List[CameraPoseRead]:
+        return await self._db_client.list_camera_poses(source_uuid, start, end)
+
+    async def current_camera_pose(self, source_uuid: str) -> Optional[CameraPoseRead]:
+        return await self._db_client.current_camera_pose(source_uuid)
+
+    async def camera_pose_ref(self, pose_uuid: str, regime: Optional[str]) -> Optional[bytes]:
+        ref = await self._db_client.get_camera_pose_ref(pose_uuid, regime)
+        return None if ref is None else ref.jpeg
+
+    async def put_camera_pose_ref(
+        self, pose_uuid: str, regime: str, jpeg: bytes, width: int, height: int, captured_at: datetime
+    ) -> bool:
+        return await self._db_client.put_camera_pose_ref(pose_uuid, regime, jpeg, width, height, captured_at)
+
+    async def open_camera_pose(
+        self,
+        source_uuid: str,
+        started_at: datetime,
+        detection: Dict[str, Any],
+        ref: Optional[Tuple[str, bytes, int, int]],
+    ) -> CameraPoseRead:
+        return await self._db_client.open_camera_pose(source_uuid, started_at, detection, ref)
+
+    async def dismiss_camera_pose(self, pose_uuid: str) -> Optional[CameraPoseRead]:
+        return await self._db_client.dismiss_camera_pose(pose_uuid)
+
+    async def prune_presence(self, now: Optional[datetime] = None) -> Dict[str, int]:
+        """Fold aged hourly heatmaps into dailies and delete aged paths."""
+        now = now or datetime.now(timezone.utc)
+        hourly_days = await self._numeric_setting(
+            PRESENCE_HOURLY_DAYS_SETTING_KEY, DEFAULT_PRESENCE_HOURLY_DAYS, "days"
+        )
+        path_days = await self._numeric_setting(PRESENCE_PATH_DAYS_SETTING_KEY, DEFAULT_PRESENCE_PATH_DAYS, "days")
+        folded = 0
+        pruned = 0
+        if hourly_days > 0:
+            folded = await self._db_client.rollup_presence_heatmaps(now - timedelta(days=hourly_days))
+        if path_days > 0:
+            pruned = await self._db_client.prune_presence_paths(now - timedelta(days=path_days))
+        if folded or pruned:
+            logger.info("Presence retention: folded %s hourly heatmap row(s), deleted %s path(s)", folded, pruned)
+        return {"foldedHourly": folded, "deletedPaths": pruned}
