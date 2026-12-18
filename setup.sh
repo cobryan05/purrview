@@ -651,6 +651,14 @@ done
 [ "$TRAINING_PORT" = "8005" ] && TRAINING_PORT=""
 [ "$TRAINING_SUPERVISORD_PORT" = "9002" ] && TRAINING_SUPERVISORD_PORT=""
 
+# ---- start on boot ----------------------------------------------------------
+# Only "no" is written: unless-stopped is the compose default.
+RESTART_POLICY=""
+echo
+if ! ask "Start PurrView automatically when this computer boots?" y; then
+  RESTART_POLICY="no"
+fi
+
 echo
 if ask "Tune cache and buffer sizes? (defaults are fine for most deployments)" n; then
   echo
@@ -724,6 +732,7 @@ fi
   [ -n "$RTSP_PORT" ] && echo "RTSP_PORT=$RTSP_PORT"
   [ -n "$TRAINING_PORT" ] && echo "TRAINING_PORT=$TRAINING_PORT"
   [ -n "$TRAINING_SUPERVISORD_PORT" ] && echo "TRAINING_SUPERVISORD_PORT=$TRAINING_SUPERVISORD_PORT"
+  [ -n "$RESTART_POLICY" ] && echo "RESTART_POLICY=$RESTART_POLICY"
   # Sizing knobs are only written when the user opted into tuning them; otherwise
   # the compose defaults apply, so an untuned .env stays as short as it was.
   echo
@@ -758,6 +767,9 @@ fi
 if [ "$SEPARATE_TRAINING" = "y" ]; then
   echo "Training supervisord: http://localhost:${TRAINING_SUPERVISORD_PORT:-9002}"
 fi
+[ "$RESTART_POLICY" = "no" ] \
+  && echo "Start on boot:       no (start with: docker compose up -d)" \
+  || echo "Start on boot:       yes"
 if [ -n "$TRAINING_SERVER_HOST" ]; then
   echo "Remote trainer:      http://${TRAINING_SERVER_HOST}:${TRAINING_SERVER_PORT:-8005}"
 fi
