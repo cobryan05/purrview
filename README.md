@@ -715,6 +715,25 @@ and it shows up in the Events pane as something to fix.
  Home Assistant let us know when it's been too long since the last time she used the litter and must
  be escorted.*
 
+### Location history
+
+PurrView can record where each subject goes on each camera, and draw it as a
+heatmap over the camera's view with the paths it walked on top. Turn it on per
+watcher: open the watcher and tick the subjects under **Location history**. Only
+the subjects you tick are recorded. How long the data is kept is set under
+Settings → Location History.
+
+You can see it in two places. In the app, Cameras → Activity shows it with a
+replay that plays a range's paths back in time order. In Home Assistant, the
+integration's location history card shows it for the last day, week, 30 days or
+90 days. If a camera was moved during the range, each camera position is shown
+separately, because the two views don't line up.
+
+![A location heatmap with walked paths over a camera's view](docs/screenshots/screen14.webp)
+
+*One cat in the office: warm patches where she spends her time, and the paths
+she walked between them.*
+
 ### What gets an entity
 
 Four tiers, each answering a different question. The first three are published
@@ -819,6 +838,11 @@ bucket, split by cat or by camera, and a tab per time range, use
 [`apexcharts-card`](https://github.com/RomRider/apexcharts-card). It reads the
 same long-term statistics, so the year tab is complete from the day the entities
 first appeared.
+
+![Daily litter box and water visits for a month, stacked by cat and by camera](docs/screenshots/screen13.webp)
+
+*The month tab: litter box visits by cat and by litter box, and water visits by
+cat.*
 
 1. **Install the card.** HACS → search *apexcharts-card* → Download, then reload
    the browser. HACS registers the resource for you.
