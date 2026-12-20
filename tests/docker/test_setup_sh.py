@@ -193,8 +193,8 @@ def test_setup_permutations(tmp_path, label, gpu, stdin, expected, forbidden):
 def test_setup_respects_declined_overwrite(tmp_path):
     sentinel = "COMPOSE_PROFILES=SENTINEL\n"
     # role 2, decline GPU inference, no remote trainer, default ports, decline size
-    # tuning, then decline the overwrite prompt.
-    result = run_setup(tmp_path, gpu=False, stdin="2\nn\nn\n\n\n\nn\nn\n", preexisting_env=sentinel)
+    # tuning, keep start-on-boot, then decline the overwrite prompt.
+    result = run_setup(tmp_path, gpu=False, stdin="2\nn\nn\n\n\n\nn\n\nn\n", preexisting_env=sentinel)
     assert result == {"COMPOSE_PROFILES": "SENTINEL"}, "declining overwrite must leave .env untouched"
 
 
@@ -365,3 +365,17 @@ class TestHostPortPrompts:
         result = run_setup(tmp_path, gpu=False, stdin="2\nn\ny\ngpu-box.lan\n\n\n\n\nn\n")
         assert result["TRAINING_SERVER_HOST"] == "gpu-box.lan"
         assert "TRAINING_SERVER_PORT" not in result
+
+
+class TestStartOnBoot:
+    """Only a "no" is written; unless-stopped is the compose default."""
+
+    def test_declining_writes_restart_policy_no(self, tmp_path):
+        # role 2, n(gpu) n(remote), three default ports, n(tune), n(start on boot)
+        result = run_setup(tmp_path, gpu=False, stdin="2\nn\nn\n\n\n\nn\nn\n")
+        assert result["RESTART_POLICY"] == "no"
+
+    def test_accepting_writes_no_restart_policy(self, tmp_path):
+        result = run_setup(tmp_path, gpu=False, stdin="2\nn\nn\n\n\n\nn\ny\n")
+        assert result is not None
+        assert "RESTART_POLICY" not in result

@@ -160,7 +160,7 @@ services:
       - "${APP_PORT:-7999}:7999"   # PurrView main app
       - "${RTSP_PORT:-8553}:8554"   # RTSP relay
       - "${SUPERVISORD_PORT:-9001}:9001"   # Supervisord
-    restart: unless-stopped
+    restart: ${RESTART_POLICY:-unless-stopped}
     profiles: ["app"]
 
   # -------------------------------------------------------------------
@@ -195,7 +195,7 @@ services:
     ports:
       - "${TRAINING_PORT:-8005}:8005"   # Training API server
       - "${TRAINING_SUPERVISORD_PORT:-9002}:9001"   # Supervisord dashboard
-    restart: unless-stopped
+    restart: ${RESTART_POLICY:-unless-stopped}
     profiles: ["training"]
 
   # -------------------------------------------------------------------
@@ -256,7 +256,7 @@ services:
       - "${TRAINING_PORT:-8005}:8005"   # Training server
       - "${RTSP_PORT:-8553}:8554"   # RTSP relay
       - "${SUPERVISORD_PORT:-9001}:9001"   # Supervisord
-    restart: unless-stopped
+    restart: ${RESTART_POLICY:-unless-stopped}
     profiles: ["mono"]
 
   # -------------------------------------------------------------------
@@ -422,7 +422,7 @@ services:
       - "${TRAINING_PORT:-8005}:8005"
       - "${RTSP_PORT:-8553}:8554"
       - "${SUPERVISORD_PORT:-9001}:9001"
-    restart: unless-stopped
+    restart: ${RESTART_POLICY:-unless-stopped}
     profiles: ["dev-mono"]
 
 volumes:
