@@ -651,14 +651,6 @@ done
 [ "$TRAINING_PORT" = "8005" ] && TRAINING_PORT=""
 [ "$TRAINING_SUPERVISORD_PORT" = "9002" ] && TRAINING_SUPERVISORD_PORT=""
 
-# ---- start on boot ----------------------------------------------------------
-# Only "no" is written: unless-stopped is the compose default.
-RESTART_POLICY=""
-echo
-if ! ask "Start PurrView automatically when this computer boots?" y; then
-  RESTART_POLICY="no"
-fi
-
 echo
 if ask "Tune cache and buffer sizes? (defaults are fine for most deployments)" n; then
   echo
@@ -693,6 +685,14 @@ if ask "Tune cache and buffer sizes? (defaults are fine for most deployments)" n
     TRAINING_CACHE_SWEEP_INTERVAL_SEC="$(ask_int "  Sweep interval (seconds):" 3600)"
     echo
   fi
+fi
+
+# ---- start on boot ----------------------------------------------------------
+# Only "no" is written: unless-stopped is the compose default.
+RESTART_POLICY=""
+echo
+if ! ask "Start PurrView automatically when this computer boots?" y; then
+  RESTART_POLICY="no"
 fi
 
 # ---- write .env -----------------------------------------------------------
