@@ -118,6 +118,16 @@ class RingMqttImageProvider(ImageProvider):
     #: older than a couple of frames is of no use to a live consumer.
     QUEUE_SIZE = 2
 
+    #: Floor on `live_snapshot_interval_s`, in seconds.
+    MIN_LIVE_SNAPSHOT_INTERVAL_S = 30.0
+
+    #: Seconds after `start()` before the first live-snapshot grab, giving ring-mqtt a
+    #: chance to deliver a snapshot of its own first.
+    LIVE_SNAPSHOT_STARTUP_GRACE_S = 15.0
+
+    #: Seconds a single live-snapshot grab may take, connect included.
+    LIVE_SNAPSHOT_TIMEOUT_S = 45.0
+
     # Injectable seams for tests — patched on the instance rather than on the global
     # modules, which are shared process-wide and unsafe to monkeypatch while other
     # tests run concurrently.
@@ -167,6 +177,8 @@ class RingMqttImageProvider(ImageProvider):
         live_hold_s: float = 15.0,
         min_capture_interval: float = 0.0,
         repair_corruption: bool = False,
+        snapshot_from_live: bool = False,
+        live_snapshot_interval_s: float = 120.0,
     ):
         self._broker_address: str = broker_address
         self._broker_port: int = int(broker_port)
@@ -184,6 +196,16 @@ class RingMqttImageProvider(ImageProvider):
         #: off `_live_provider`: the flag has to answer while the camera is idle too, and
         #: the delegate only exists while it is live.
         self.repair_corruption: bool = bool(repair_corruption)
+        #: Grab an idle-tier frame from the live stream when ring-mqtt has published no
+        #: snapshot for `live_snapshot_interval_s`.
+        self._snapshot_from_live: bool = bool(snapshot_from_live)
+        self._live_snapshot_interval_s: float = max(float(live_snapshot_interval_s), self.MIN_LIVE_SNAPSHOT_INTERVAL_S)
+        self._live_snapshot_task: Optional[asyncio.Task] = None
+        #: Monotonic time the live tier last came down; counts as a fresh frame for the
+        #: live-snapshot fallback. None if it has not been live.
+        self._last_live_at: Optional[float] = None
+        #: Monotonic time `start()` first ran. None before then.
+        self._started_at: Optional[float] = None
 
         self._min_capture_interval: float = min_capture_interval
         self.min_capture_interval: float = min_capture_interval
@@ -316,9 +338,22 @@ class RingMqttImageProvider(ImageProvider):
             self._mqtt_client.subscribe(f"{self._base}/stream/state", self._on_stream_state, absoluteTopic=True)
             self._mqtt_client.subscribe(f"{self._base}/stream/command", self._on_stream_command, absoluteTopic=True)
             self._subscribed = True
+        if self._started_at is None:
+            self._started_at = self._now()
+        if self._snapshot_from_live and self._live_snapshot_task is None:
+            self._live_snapshot_task = asyncio.get_running_loop().create_task(self._live_snapshot_loop())
 
     async def stop(self) -> None:
         """Release everything, and put the camera back to sleep if we woke it."""
+        if self._live_snapshot_task is not None:
+            task, self._live_snapshot_task = self._live_snapshot_task, None
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Live-snapshot loop for %s ended with an error", self._camera_id, exc_info=True)
         await self._deescalate()
         if self._mqtt_client is not None:
             for suffix in ("snapshot/image", "motion/state", "stream/state", "stream/command"):
@@ -383,6 +418,8 @@ class RingMqttImageProvider(ImageProvider):
                 return now + self.CONNECT_EXPECTATION_S
             return now + 2.0
         cadence = self._snapshot_cadence_s or self.ASSUMED_SNAPSHOT_CADENCE_S
+        if self._snapshot_from_live:
+            cadence = max(cadence, self._live_snapshot_interval_s + self.LIVE_SNAPSHOT_TIMEOUT_S)
         base = self._last_snapshot_at if self._last_snapshot_at is not None else now
         deadline = base + cadence * self.CADENCE_SLACK
         # Never hand back a deadline already in the past: a consumer deriving a wait
@@ -415,15 +452,21 @@ class RingMqttImageProvider(ImageProvider):
                 logger.debug("Dropping a Ring snapshot received while no event loop is bound")
                 return
             raw = mqtt_msg.payload
-            image = Image.open(io.BytesIO(raw))
-            # ring-mqtt publishes RGB JPEGs; the rest of this app treats a frame as
-            # BGR, so the swap has to happen here. Getting it wrong is silent —
-            # nothing downstream can tell — and shows up only as worse detections.
-            frame = np.array(image.convert("RGB"))[..., ::-1]
+            frame = self._decode_jpeg(raw)
             self._note_snapshot_arrival()
             asyncio.run_coroutine_threadsafe(self._offer_snapshot(frame, raw), loop)
         except Exception:
             logger.error("Failed to decode a Ring snapshot", exc_info=True)
+
+    @staticmethod
+    def _decode_jpeg(raw: bytes) -> np.ndarray:
+        """Decode an RGB JPEG into the BGR array the rest of the app expects.
+
+        A missed RGB→BGR swap is silent: nothing downstream can tell, and it shows up
+        only as worse detections.
+        """
+        image = Image.open(io.BytesIO(raw))
+        return np.array(image.convert("RGB"))[..., ::-1]
 
     def _on_motion(self, mqtt_msg) -> None:
         """Escalate for as long as ring-mqtt says the motion event is running.
@@ -567,6 +610,102 @@ class RingMqttImageProvider(ImageProvider):
         self._snapshot_queue.put_nowait((frame, raw))
 
     ################################################################################
+    # Live-snapshot fallback
+    ################################################################################
+
+    def _live_snapshot_due_at(self) -> float:
+        """Monotonic time the next live-snapshot grab is due.
+
+        One interval after the newest idle-tier frame or live-tier exit, so a camera
+        whose ring-mqtt snapshots are arriving is never grabbed from.
+        """
+        recent = [t for t in (self._last_snapshot_at, self._last_live_at) if t is not None]
+        if recent:
+            return max(recent) + self._live_snapshot_interval_s
+        started = self._started_at if self._started_at is not None else self._now()
+        return started + self.LIVE_SNAPSHOT_STARTUP_GRACE_S
+
+    async def _live_snapshot_loop(self) -> None:
+        """Grab a frame off the live stream whenever ring-mqtt's snapshots go stale."""
+        while True:
+            wait_s = self._live_snapshot_due_at() - self._now()
+            if wait_s > 0:
+                await self._sleep(wait_s)
+                continue
+            if self._live_provider is not None or self._motion_active:
+                # The live tier is producing frames (or about to); try again one
+                # interval after it ends.
+                self._last_live_at = self._now()
+                continue
+            raw = await self._grab_live_jpeg()
+            if raw is None:
+                # Back off a full interval rather than retrying a dead stream at once.
+                self._last_live_at = self._now()
+                continue
+            try:
+                frame = self._decode_jpeg(raw)
+            except Exception:
+                logger.error("Failed to decode a live snapshot from %s", self._camera_id, exc_info=True)
+                self._last_live_at = self._now()
+                continue
+            self._note_snapshot_arrival()
+            await self._offer_snapshot(frame, raw)
+
+    async def _grab_live_jpeg(self) -> Optional[bytes]:
+        """One JPEG from the camera's live RTSP path, or None on failure.
+
+        Reads ring-mqtt's RTSP directly rather than through the relay, and does not
+        publish `stream/command`: that topic is the escalation trigger for every
+        provider watching this camera, including this one.
+        """
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-rtsp_transport",
+            "tcp",
+            "-i",
+            self.live_url,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "pipe:1",
+        ]
+        started = self._now()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+        except Exception:
+            logger.error("Could not launch ffmpeg for a live snapshot of %s", self._camera_id, exc_info=True)
+            return None
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.LIVE_SNAPSHOT_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("Live snapshot of %s timed out after %.0fs", self._camera_id, self.LIVE_SNAPSHOT_TIMEOUT_S)
+            return None
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode != 0 or stdout[:2] != b"\xff\xd8":
+            logger.warning(
+                "Live snapshot of %s failed (rc=%s): %s",
+                self._camera_id,
+                proc.returncode,
+                stderr.decode(errors="replace").strip()[-300:],
+            )
+            return None
+        logger.info("Took a live snapshot of %s in %.1fs", self._camera_id, self._now() - started)
+        return stdout
+
+    ################################################################################
     # Tier transitions
     ################################################################################
 
@@ -677,6 +816,7 @@ class RingMqttImageProvider(ImageProvider):
         async with self._tier_lock:
             if self._live_provider is not None:
                 provider, self._live_provider = self._live_provider, None
+                self._last_live_at = self._now()
                 try:
                     await provider.stop()
                 except Exception:
@@ -738,6 +878,16 @@ class RingMqttImageProvider(ImageProvider):
             if snapshot is not None:
                 return snapshot
 
+    @property
+    def _idle_frame_timeout_s(self) -> float:
+        """Seconds the idle tier waits for a frame before raising.
+
+        With the live-snapshot fallback on, covers two grab intervals plus their grabs.
+        """
+        if not self._snapshot_from_live:
+            return self.IDLE_FRAME_TIMEOUT
+        return max(self.IDLE_FRAME_TIMEOUT, 2 * (self._live_snapshot_interval_s + self.LIVE_SNAPSHOT_TIMEOUT_S))
+
     async def _next_snapshot(self) -> Optional[ImageWithProviderMetadata]:
         """The next cloud snapshot, or None if a live trigger arrived while waiting.
 
@@ -749,7 +899,7 @@ class RingMqttImageProvider(ImageProvider):
         waiter = asyncio.ensure_future(self._escalate_event.wait())
         try:
             done, _ = await asyncio.wait(
-                (getter, waiter), timeout=self.IDLE_FRAME_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
+                (getter, waiter), timeout=self._idle_frame_timeout_s, return_when=asyncio.FIRST_COMPLETED
             )
         finally:
             waiter.cancel()
@@ -767,7 +917,9 @@ class RingMqttImageProvider(ImageProvider):
                 self._escalate_event.clear()
             return None
         else:
-            raise TimeoutError(f"No snapshot from Ring camera {self._camera_id} within {self.IDLE_FRAME_TIMEOUT:.0f}s")
+            raise TimeoutError(
+                f"No snapshot from Ring camera {self._camera_id} within {self._idle_frame_timeout_s:.0f}s"
+            )
 
         frame_idx = self._frame_idx
         self._frame_idx += 1
@@ -870,5 +1022,32 @@ class RingMqttImageProvider(ImageProvider):
                 "required": False,
                 "default": False,
                 "description": REPAIR_CORRUPTION_DESCRIPTION,
+            },
+            "snapshot_from_live": {
+                "label": "Snapshots From Live View",
+                "type": "boolean",
+                "required": False,
+                "default": False,
+                "description": (
+                    "Fallback for a camera whose ring-mqtt snapshots have stopped: when none has "
+                    "arrived for the interval below, briefly open live view and take one frame. "
+                    "Has no effect while ring-mqtt snapshots are arriving. Warning: each grab "
+                    "wakes the camera, and while it is live the camera raises no motion events, "
+                    "so motion during a grab is missed. Going live takes about 2-3s (2.1-2.7s "
+                    "measured on a Ring deck camera); Ring drops the stream as soon as the frame "
+                    "is taken. Battery cameras also pay for every grab in battery."
+                ),
+            },
+            "live_snapshot_interval_s": {
+                "label": "Live Snapshot Interval (s)",
+                "type": "float",
+                "required": False,
+                "default": 120.0,
+                "description": (
+                    "Seconds without a snapshot before a live-view grab (minimum 30). Each grab "
+                    "blinds motion detection for about the 2-3s it takes to go live, so the "
+                    "share of time the camera cannot report motion is roughly 3 / interval: "
+                    "about 2% at 120s, 10% at 30s. Keep it well above the startup time."
+                ),
             },
         }
