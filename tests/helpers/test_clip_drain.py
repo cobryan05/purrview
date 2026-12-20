@@ -514,6 +514,83 @@ class TestConcatParts:
         steps = {b - a for (a, _), (b, _) in zip(joined, joined[1:])}
         assert len(steps) == 1, f"frames are not evenly spaced across the seams: {sorted(steps)}"
 
+    @staticmethod
+    def _stream_durations(path: Path) -> dict:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "csv=p=0", str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        durations: dict = {}
+        for line in out.splitlines():
+            kind, _, value = line.partition(",")
+            durations.setdefault(kind, float(value))
+        return durations
+
+    def test_audio_first_parts_keep_their_video_across_a_seam(self, tmp_path):
+        """Ring recordings list their audio tracks before video. Every contiguous part
+        after the first is remuxed to drop its edit list, and that remux must not reorder
+        the streams: the concat demuxer pairs streams by index, so a reordered part writes
+        its video into the audio track and the clip's picture stops at the first seam."""
+        src = tmp_path / "src.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10:duration=4.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4.5",
+                "-map",
+                "1:a",
+                "-map",
+                "0:v",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "libx264",
+                "-g",
+                "10",
+                "-keyint_min",
+                "10",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                str(src),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        parts = []
+        for index, (start, span) in enumerate([(0.0, 1.5), (1.5, 1.7), (3.2, 1.3)]):
+            part = tmp_path / f"p{index}.mp4"
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-ss", str(start), "-i", str(src), "-t", str(span)]
+                + ["-map", "0", "-c", "copy", str(part)],
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+            parts.append(part)
+        assert self._first_packet_pts(parts[1]) < 0, "fixture no longer produces a mid-GOP head"
+
+        dest = tmp_path / "joined.mp4"
+        concat_parts(parts, dest, contiguous=[False, True, True])
+
+        joined = self._stream_durations(dest)
+        assert joined["video"] == pytest.approx(4.5, abs=0.3), f"video lost across a seam: {joined}"
+        assert joined["audio"] == pytest.approx(4.5, abs=0.5), f"audio track carries another stream: {joined}"
+
     def test_a_gap_between_parts_keeps_the_earlier_part_whole(self, tmp_path):
         """A part that does not continue its predecessor duplicates nothing, so nothing of
         the earlier part may be trimmed to make room for its head."""
