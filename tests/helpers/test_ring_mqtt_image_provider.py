@@ -605,3 +605,88 @@ class TestBufferFactsFollowTheTier:
 
         assert len(client.published) == published_before
         assert provider._live_until == 1015.0
+
+
+class TestLiveSnapshotFallback:
+    """`snapshot_from_live`: a frame off the live stream when ring-mqtt's snapshots stop."""
+
+    @staticmethod
+    async def _fallback_provider(sleeps_allowed: int, on_sleep=None, **kwargs):
+        """A started provider with a fake clock, a recorded grab and a bounded sleep.
+
+        Each sleep advances the clock by its duration (calling `on_sleep` first, if
+        given); after `sleeps_allowed` of them the loop parks forever so the test
+        controls exactly how many intervals elapse.
+        """
+        provider = RingMqttImageProvider(
+            broker_address="broker.invalid",
+            location_id=LOCATION,
+            camera_id=CAMERA,
+            snapshot_from_live=True,
+            live_snapshot_interval_s=60.0,
+            **kwargs,
+        )
+        now = [1000.0]
+        grabs: list[float] = []
+        remaining = [sleeps_allowed]
+
+        async def fake_sleep(seconds):
+            if remaining[0] <= 0:
+                await asyncio.Event().wait()
+            remaining[0] -= 1
+            now[0] += seconds
+            if on_sleep is not None:
+                on_sleep(provider)
+            await asyncio.sleep(0)
+
+        async def fake_grab():
+            grabs.append(now[0])
+            return _jpeg_bytes((0, 0, 255))
+
+        provider._now = lambda: now[0]
+        provider._sleep = fake_sleep
+        provider._grab_live_jpeg = fake_grab
+        await provider.start()
+        return provider, provider._mqtt_client, grabs
+
+    async def test_grabs_a_frame_when_ring_mqtt_publishes_none(self, fakes):
+        provider, client, grabs = await self._fallback_provider(sleeps_allowed=1)
+        try:
+            image = await asyncio.wait_for(provider.getNextImage(), timeout=2.0)
+        finally:
+            await provider.stop()
+
+        assert len(grabs) == 1
+        blue, _green, red = image.image[0, 0]
+        assert blue > 200 and red < 60
+        assert image.encoded_b64 is not None
+        assert not any(
+            topic.endswith("stream/command") for topic, _ in client.published
+        ), "a grab must not publish the topic every watcher escalates on"
+        assert provider._live_provider is None
+
+    async def test_stays_dormant_while_ring_mqtt_snapshots_arrive(self, fakes):
+        def ring_mqtt_publishes(provider):
+            provider._mqtt_client.deliver(f"{BASE}/snapshot/image", _jpeg_bytes((255, 0, 0)))
+
+        provider, client, grabs = await self._fallback_provider(sleeps_allowed=4, on_sleep=ring_mqtt_publishes)
+        try:
+            for _ in range(3):
+                await asyncio.wait_for(provider.getNextImage(), timeout=2.0)
+        finally:
+            await provider.stop()
+
+        assert grabs == []
+
+    async def test_no_grab_while_the_live_tier_is_up(self, fakes):
+        provider, client, grabs = await self._fallback_provider(sleeps_allowed=3)
+        try:
+            client.deliver(f"{BASE}/motion/state", b"ON")
+            await asyncio.wait_for(provider.getNextImage(), timeout=2.0)
+            assert provider._live_provider is not None
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            await provider.stop()
+
+        assert grabs == []
