@@ -355,7 +355,9 @@ def _packet_span(path: Path) -> Optional[Tuple[float, float]]:
 
 def _drop_edit_list(src: Path, dest: Path) -> bool:
     cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-ignore_editlist", "1", "-i", str(src)]
-    cmd += ["-c", "copy", "-f", "mp4", str(dest)]
+    # `-map 0` keeps every stream in its original order; the concat demuxer pairs streams
+    # by index, so a part whose streams were reordered lands in the wrong tracks.
+    cmd += ["-map", "0", "-c", "copy", "-f", "mp4", str(dest)]
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
